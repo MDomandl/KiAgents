@@ -137,6 +137,7 @@ class Config:
     use_equal_weight: bool = False
     friction_eps: float = 0.0
     weight_round_step: float = 0.0
+    max_turnover_cap: float = 1.0
 
     require_above_sma: bool = False
     regime_below_action: str = "HOLD"
@@ -379,6 +380,10 @@ class Config:
             weight_round_step=_coalesce(args.weight_round_step,
                                         d.get("weight_round_step"),
                                         cls.weight_round_step),
+            max_turnover_cap=float(_coalesce(
+                cfg_toml.get("max_turnover_cap"),
+                cls.max_turnover_cap,
+            )),
 
             max_per_sector=_coalesce(args.max_per_sector,
                                      d.get("max_per_sector"),
