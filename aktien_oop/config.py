@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import argparse, logging, json
 from typing import Optional
+import copy
+from .configuration_evidence import attach_evidence, source_record
 try:
     import tomllib  # Py>=3.11
 except Exception:
@@ -44,7 +46,7 @@ def _resolve_cfg_path(raw: str) -> Path:
     # Fallback: erster Kandidat (wird später zum Fehler)
     return Path(raw)
 
-def _load_toml_chain(paths: list[str]) -> dict:
+def _load_toml_chain(paths: list[str], *, trace=None) -> dict:
     if not paths:
         return {}
     if tomllib is None:
@@ -58,7 +60,10 @@ def _load_toml_chain(paths: list[str]) -> dict:
                 f"Versucht u.a.: '{fp}'. Bitte Pfad prüfen."
             )
         with open(fp, "rb") as f:
-            d = tomllib.load(f) or {}
+            content = f.read()
+            d = tomllib.loads(content.decode("utf-8")) or {}
+        if trace is not None:
+            trace.append(source_record(fp, content, d))
         _deep_merge(merged, d)
     return merged
 
@@ -157,6 +162,8 @@ class Config:
     max_lookback_days: int = 360  # Sicherheits-Puffer, falls as_of genutzt wird
     max_active_names: int = 8
 
+    configuration_evidence: dict | None = field(default=None, repr=False, compare=False)
+
     @property
     def force(self) -> bool:
         return self.force_rebalance
@@ -241,7 +248,9 @@ class Config:
         args = ap.parse_args()
 
         # --- TOML laden & Sections aufsplitten ---
-        cfg_toml = _load_toml_chain(args.configs or [])
+        config_sources = []
+        cfg_toml = _load_toml_chain(args.configs or [], trace=config_sources)
+        generated_toml = copy.deepcopy(cfg_toml)
 
         core_cfg = cfg_toml.get("core", {}) or {}
         win_cfg = cfg_toml.get("windows", {}) or {}
@@ -453,7 +462,7 @@ class Config:
             getattr(cfg, "dump_decision_bundles", None),
         )
 
-        return cfg
+        return attach_evidence(cfg, "RUN", generated_toml, args, config_sources)
 
 def _parse_sector_limits(pairs: list[str] | None) -> dict[str,int] | None:
     """Erwartet z. B.: ['Information Technology=2','Industrials=1']"""

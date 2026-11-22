@@ -10,6 +10,7 @@ from .config import Config, normalize_ticker
 from typing import Any
 from .utils import as_series
 from .market_data_cache import MarketDataRequest, get_default_market_data_cache
+from .configuration_evidence import observe_runtime
 
 @dataclass(frozen=True)
 class RegimeDecision:
@@ -275,11 +276,16 @@ class DataClient:
 
         # Wenn Regime nicht aktiv: immer proceed
         if not require:
+            observe_runtime(cfg, "GATE", gate_enabled=False,
+                            gate_sma_days=None, gate_period=None)
             return {"ok": True, "reason": "", "action": "PROCEED", "below_action": action_below}
 
         sma_days = int(getattr(cfg, "regime_sma_days", 200) or 200)
         period = str(getattr(cfg, "period", "800d") or "800d")
 
+        observe_runtime(cfg, "GATE", gate_enabled=True,
+                        gate_sma_days=sma_days, gate_period=period,
+                        gate_ticker="^GSPC", gate_adjusted=False)
         ok = self.sp500_above_200dma(as_of=as_of, sma_days=sma_days, period=period)
         if ok:
             # Hier explizit action setzen, damit Caller nicht raten muss

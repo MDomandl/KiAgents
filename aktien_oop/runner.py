@@ -16,6 +16,7 @@ import json
 from json import dumps
 from dataclasses import asdict
 from .config import Config, normalize_ticker, setup_logging
+from .configuration_evidence import observe_runtime, evidence_snapshot
 from .data_client import DataClient
 from .engine import SignalEngine
 from .store import PortfolioStore, PositionSnapshot
@@ -256,6 +257,7 @@ class Runner:
 
         # 3) Bundle aufbauen – as_of als Datum-String
         bundle = {
+            "configuration_evidence": evidence_snapshot(self.cfg),
             "kind": "RUN",
             "run_id": f"{prefix}_{run_ts}",
             "as_of": as_of_str,
@@ -449,7 +451,7 @@ class Runner:
         """
         cfg = self.cfg
 
-        return CalcParams(
+        params = CalcParams(
             # Basis
             as_of=str(norm["as_of"]),
             period=norm["period"],
@@ -494,6 +496,15 @@ class Runner:
             dump_weights=bool(getattr(cfg, "dump_weights", False) or getattr(cfg, "dump_friction_debug", False)),
             dump_tag="RUN",
         )
+
+        observe_runtime(cfg, "RUN", params,
+                        gate_ticker="^GSPC", gate_adjusted=False,
+                        gate_enabled=bool(cfg.require_above_sma),
+                        legacy_exposure_active=False, legacy_voltarget_active=False,
+                        cadence="system_calendar_month_with_force_override",
+                        force_rebalance=cfg.force_rebalance,
+                        sizing="equal_initial_weights", turnover_cap_effect="legacy_cost_only")
+        return params
 
     # ---------------------------
     # Main
@@ -560,6 +571,10 @@ class Runner:
 
         tickers = self.load_tickers()
         sector_map = self._load_sector_map()
+        observe_runtime(self.cfg, "RUN", universe_tickers=sorted(tickers),
+                        universe_file=str(self.universe_file),
+                        sector_meta_file=str(self.universe_meta_file),
+                        sector_mapping=sector_map)
         logging.info("Starte Bewertung (%d Ticker)...", len(tickers))
         logging.info(
             "Universe: name=%s file=%s len=%d hash=%s",
@@ -694,6 +709,9 @@ class Runner:
         action = str(decision.get("action", "PROCEED") or "PROCEED").upper()
         # ------------------------
 
+        observe_runtime(self.cfg, "RUN", params, decision=decision,
+                        core_invoked=action not in ("HOLD", "SELL"),
+                        core_params_constructed=True)
         # Jetzt erst der Core-Call:
         if action == "PROCEED":
             weights, scores = calculate_portfolio(

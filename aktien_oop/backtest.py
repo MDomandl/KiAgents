@@ -14,7 +14,8 @@ try:
     from zoneinfo import ZoneInfo  # Py>=3.9
 except Exception:
     ZoneInfo = None
-from dataclasses import dataclass, asdict, is_dataclass
+from dataclasses import dataclass, asdict, is_dataclass, field
+from .configuration_evidence import attach_evidence, source_record, observe_runtime, evidence_snapshot
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, Dict, Tuple, Any
@@ -107,6 +108,7 @@ class BTConfig:
 
     verbose: bool = False
     universe_name: str = "sp500"
+    configuration_evidence: dict | None = field(default=None, repr=False, compare=False)
 
 # ---------------------------------------
 # Hilfen
@@ -788,6 +790,11 @@ class Backtester:
         sma200_all = sma200_all[valid_cols_preload]
         sma100_all = sma100_all[valid_cols_preload]
         secmap = {t: secmap_pre.get(t, "UNKNOWN") for t in valid_cols_preload}  # <- ab hier 'secmap' verfügbar
+        observe_runtime(self.cfg, "BT", universe_tickers=sorted(self.tickers),
+                        universe_file=str(self.universe_file),
+                        sector_meta=self.cfg.sector_meta, sector_mapping=secmap,
+                        preload_tickers=sorted(valid_cols_preload),
+                        price_download_adjusted=True)
         # === /PREPARE ===
 
         # 3) Backtest-Schleife
@@ -798,6 +805,9 @@ class Backtester:
             # Nur jeden n-ten Termin handeln?
             n = int(getattr(self.cfg, "rebalance_every_n", 1) or 1)
             if n > 1 and (i % n) != 0:
+                observe_runtime(self.cfg, "BT", as_of=d.strftime("%Y-%m-%d"),
+                                core_invoked=False, core_params_constructed=False,
+                                decision=None, cadence_skipped=True)
                 # KEIN Reweighting: Kosten = 0, mit aktuellen Gewichten weiterlaufen
                 trade_cost = 0.0
                 equity_rows.append({"date": pd.Timestamp(d), "equity": equity_val})
@@ -889,15 +899,14 @@ class Backtester:
                         run_id=_rid_str or None,
                         top_k=int(self.cfg.top_k),
                         buffer_k=int(self.cfg.buffer_k),
-                        max_per_sector=(getattr(self.cfg, "max_per_sector", None)
-                                        or getattr(getattr(self.cfg, "limits", object()), "max_per_sector", None)
-                                        or getattr(getattr(self.cfg, "filters", object()), "max_per_sector", None)),
+                        max_per_sector=getattr(self.cfg, "max_per_sector", None),
                         max_active_names=int(getattr(self.cfg, "max_active_names", 0) or 0),
                         include_cash=bool(getattr(self.cfg, "include_cash", False)),
+                        configuration_evidence=evidence_snapshot(self.cfg),
                         params={
                             "friction_eps": float(getattr(self.cfg, "friction_eps", 0.0) or 0.0),
                             "friction_eps_pct": float(getattr(self.cfg, "friction_eps_pct", 0.0) or 0.0),
-                            "max_turnover_cap": float(getattr(self.cfg, "max_turnover_cap", 1.0) or 1.0),
+                            "max_turnover_cap": float(getattr(self.cfg, "max_turnover_cap", 1.0)),
                             "weight_round_step": float(getattr(self.cfg, "weight_round_step", 0.0) or 0.0),
                         },
                         old_weights=_series_to_dict(cur_weights),  # vor Skip == aktuell
@@ -1001,7 +1010,21 @@ class Backtester:
                 dump_tag="BT",
             )
 
+            observe_runtime(self.cfg, "BT", cp,
+                            gate_ticker="^GSPC", gate_adjusted=False,
+                            gate_enabled=bool(self.cfg.require_above_sma),
+                            legacy_exposure_active=bool(regime_on),
+                            legacy_exposure_factor=self.cfg.regime_exposure_low,
+                            legacy_voltarget_requested=bool(vt_on),
+                            legacy_voltarget_active=bool(vt_on and vt_exp is not None),
+                            exposure_ticker=(self.cfg.benchmark_ticker or "SXR8.DE") if regime_on else None,
+                            benchmark=self.cfg.benchmark,
+                            frequency=self.cfg.frequency,
+                            cost_bps=self.cfg.cost_bps, slippage_bps=self.cfg.slippage_bps,
+                            sizing="equal_initial_weights", turnover_cap_effect="legacy_cost_only")
             decision = self.data.regime_decision(self.cfg, _asof_str)
+            observe_runtime(self.cfg, "BT", core_invoked=bool(decision["ok"]),
+                            decision=decision, core_params_constructed=True, cadence_skipped=False)
             print(f"[DBG][REGIME] as_of={_asof_str} decision={decision}")
             if not decision["ok"]:
                 if decision["action"] == "HOLD":
@@ -1207,15 +1230,13 @@ class Backtester:
                     "as_of": _asof_ts.strftime("%Y-%m-%d"),
                     "top_k": int(self.cfg.top_k),
                     "buffer_k": int(self.cfg.buffer_k),
-                    "max_per_sector": getattr(self.cfg, "max_per_sector", None)
-                        or getattr(getattr(self.cfg, "limits", object()), "max_per_sector", None)
-                        or getattr(getattr(self.cfg, "filters", object()), "max_per_sector", None),
+                    "max_per_sector": getattr(self.cfg, "max_per_sector", None),
                     "max_active_names": int(getattr(self.cfg, "max_active_names", 0) or 0),
                     "include_cash": bool(getattr(self.cfg, "include_cash", False)),
                     "params": {
                         "friction_eps": float(getattr(self.cfg, "friction_eps", 0.0) or 0.0),
                         "friction_eps_pct": float(getattr(self.cfg, "friction_eps_pct", 0.0) or 0.0),
-                        "max_turnover_cap": float(getattr(self.cfg, "max_turnover_cap", 1.0) or 1.0),
+                        "max_turnover_cap": float(getattr(self.cfg, "max_turnover_cap", 1.0)),
                         "weight_round_step": float(getattr(self.cfg, "weight_round_step", 0.0) or 0.0),
                     },
                     # diese Variablen sind an der Stelle vorhanden:
@@ -1264,15 +1285,14 @@ class Backtester:
                     # alles darunter sind deine bisherigen Zusatzfelder aus "bundle":
                     top_k=int(self.cfg.top_k),
                     buffer_k=int(self.cfg.buffer_k),
-                    max_per_sector=(getattr(self.cfg, "max_per_sector", None)
-                                    or getattr(getattr(self.cfg, "limits", object()), "max_per_sector", None)
-                                    or getattr(getattr(self.cfg, "filters", object()), "max_per_sector", None)),
+                    max_per_sector=getattr(self.cfg, "max_per_sector", None),
                     max_active_names=int(getattr(self.cfg, "max_active_names", 0) or 0),
                     include_cash=bool(getattr(self.cfg, "include_cash", False)),
+                    configuration_evidence=evidence_snapshot(self.cfg),
                     params={
                         "friction_eps": float(getattr(self.cfg, "friction_eps", 0.0) or 0.0),
                         "friction_eps_pct": float(getattr(self.cfg, "friction_eps_pct", 0.0) or 0.0),
-                        "max_turnover_cap": float(getattr(self.cfg, "max_turnover_cap", 1.0) or 1.0),
+                        "max_turnover_cap": float(getattr(self.cfg, "max_turnover_cap", 1.0)),
                         "weight_round_step": float(getattr(self.cfg, "weight_round_step", 0.0) or 0.0),
                     },
                     old_weights=_series_to_dict(old_sorted),
@@ -1600,13 +1620,17 @@ def _cash_daily_return(annual: float) -> float:
 # ---------------------------------------
 # Config laden
 # ---------------------------------------
-def _load_toml(path: str) -> dict:
+def _load_toml(path: str, *, trace=None) -> dict:
     if not path:
         return {}
     if tomllib is None:
         raise RuntimeError("tomllib nicht verfügbar (Python < 3.11). Bitte Python 3.11+ nutzen oder per CLI-Flags konfigurieren.")
     with open(path, "rb") as f:
-        return tomllib.load(f)
+        content = f.read()
+    values = tomllib.loads(content.decode("utf-8"))
+    if trace is not None:
+        trace.append(source_record(path, content, values))
+    return values
 
 
 def _coalesce(*vals):
@@ -1623,7 +1647,8 @@ def _first_not_none(*vals):
     return None
 
 def _build_cfg_from_config_and_cli(a: argparse.Namespace) -> BTConfig:
-    cfg_toml = _load_toml(a.config) if a.config else {}
+    config_sources = []
+    cfg_toml = _load_toml(a.config, trace=config_sources) if a.config else {}
 
     # --- Fenster aus [windows] lesen, falls vorhanden ---
     win = cfg_toml.get("windows") or {}
@@ -1706,7 +1731,7 @@ def _build_cfg_from_config_and_cli(a: argparse.Namespace) -> BTConfig:
     if act not in ("HOLD", "SELL"):
         act = "HOLD"
 
-    return BTConfig(
+    cfg = BTConfig(
         tickers_file     = _coalesce(a.tickers,           universe_cfg.get("tickers_file"), cfg_toml.get("tickers_file"), "aktien_oop/sp500_tickers.txt"),
         sector_meta      = _coalesce(a.sector_meta,       universe_cfg.get("meta_file"), cfg_toml.get("meta_file"), cfg_toml.get("sector_meta"), None),
         save_dir         = _coalesce(a.save_dir,          cfg_toml.get("save_dir"),       "aktien_oop"),
@@ -1827,6 +1852,9 @@ def _build_cfg_from_config_and_cli(a: argparse.Namespace) -> BTConfig:
         verbose=_coalesce(a.verbose if a.verbose else None, cfg_toml.get("verbose"), False),
         universe_name=str(universe_cfg.get("name", cfg_toml.get("universe_name", "sp500")) or "sp500"),
     )
+
+
+    return attach_evidence(cfg, "BT", cfg_toml, a, config_sources)
 
 
 # ---------------------------------------
