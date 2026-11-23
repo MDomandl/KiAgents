@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Optional
 
 import pandas as pd
+import numpy as np
 import yfinance as yf
 from dataclasses import dataclass
 
@@ -11,6 +12,7 @@ from typing import Any
 from .utils import as_series
 from .market_data_cache import MarketDataRequest, get_default_market_data_cache
 from .configuration_evidence import observe_runtime
+from .core_calc import DataQualityError, quality_issue, validate_prices, validate_price_index
 
 @dataclass(frozen=True)
 class RegimeDecision:
@@ -148,8 +150,8 @@ class DataClient:
                 continue
 
             idx = pd.to_datetime(df.index).tz_localize(None)
-            df = df.set_index(idx).sort_index()
-            s = df["Close"].astype(float).rename(t)
+            df = validate_price_index(df.set_index(idx), as_of, f"yfinance:{t}")
+            s = pd.to_numeric(df["Close"], errors="coerce").rename(t)
 
             if cutoff is not None:
                 s = s.loc[(s.index >= start) & (s.index <= cutoff)]
@@ -161,7 +163,6 @@ class DataClient:
             return pd.DataFrame()
 
         mat = pd.concat(series_list, axis=1).sort_index()
-        mat = mat.dropna(how="all")
         return mat
 
     def get_prices(self, universe, as_of, period, adjusted=True) -> pd.DataFrame:
@@ -189,7 +190,19 @@ class DataClient:
         return frame if frame is not None else pd.DataFrame()
 
     # ---------- FIX 3: Series/Scalar robust (keine ambige truth values) ----------
-    def sp500_above_200dma(self, as_of: str, sma_days: int = 200, period: str = "800d") -> bool:
+    def sp500_above_200dma(self, as_of: str, sma_days: int = 200, period: str = "800d") -> bool | None:
+        self.regime_diagnostics = []
+        try:
+            return self._sp500_signal(as_of, sma_days, period)
+        except DataQualityError as error:
+            self.regime_diagnostics = error.diagnostics
+        except Exception as error:
+            self.regime_diagnostics = [quality_issue("REGIME_SOURCE_ERROR", as_of, "yfinance:^GSPC",
+                field="Close/SMA", detail=str(error))]
+        logging.warning("Regime signal unconfirmed: %s", self.regime_diagnostics)
+        return None
+
+    def _sp500_signal(self, as_of, sma_days, period):
         as_of_ts = pd.Timestamp(as_of).normalize()
 
         days = self._period_to_days(str(period))
@@ -209,7 +222,9 @@ class DataClient:
             lambda: yf.download("^GSPC", start=start_s, end=end_s, auto_adjust=False, progress=False),
         )
         if px is None or getattr(px, "empty", True):
-            return True  # defensiv
+            raise DataQualityError([quality_issue("EMPTY_REGIME", as_of, "yfinance:^GSPC")])
+        if pd.to_datetime(px.index).max().tz_localize(None) > as_of_ts:
+            raise DataQualityError([quality_issue("FUTURE_REGIME_DATA", as_of, "yfinance:^GSPC", field="date")])
 
         # ---- Close als 1D-Series extrahieren (robust) ----
         close = None
@@ -219,29 +234,26 @@ class DataClient:
             close = px["Close"]
 
         # Fall B: MultiIndex-Spalten (z.B. ("Close", "^GSPC"))
-        if close is None and isinstance(px, pd.DataFrame) and isinstance(px.columns, pd.MultiIndex):
-            if ("Close", "^GSPC") in px.columns:
-                close = px[("Close", "^GSPC")]
-            else:
-                # fallback: nimm alle "Close"-Spalten und squeeze auf eine
-                try:
-                    close = px.xs("Close", axis=1, level=0)
-                except Exception:
-                    close = None
+        if isinstance(px.columns, pd.MultiIndex):
+            close = None
+            for key in (("Close", "^GSPC"), ("^GSPC", "Close")):
+                if key in px.columns:
+                    close = px[key]
+                    break
 
         if close is None:
-            return True
+            raise DataQualityError([quality_issue("MISSING_REGIME_CLOSE", as_of, "yfinance:^GSPC")])
 
         # close kann jetzt Series ODER DataFrame sein -> auf Series bringen
         if isinstance(close, pd.DataFrame):
-            if close.shape[1] == 0:
-                return True
+            if close.shape[1] != 1:
+                raise DataQualityError([quality_issue("AMBIGUOUS_REGIME_CLOSE", as_of, "yfinance:^GSPC")])
             close = close.iloc[:, 0]
 
-        close = close.dropna()
-        close = close[close.index <= as_of_ts]
-        if close.empty:
-            return True
+        checked, diagnostics = validate_prices(close.to_frame("^GSPC"), ["^GSPC"], as_of,
+            sma_days, "yfinance:^GSPC", held={"^GSPC"})
+        self.regime_diagnostics = diagnostics
+        close = checked["^GSPC"].astype(float)
 
         sma = close.rolling(sma_days).mean()
 
@@ -255,8 +267,8 @@ class DataClient:
         if isinstance(last_sma, pd.Series):
             last_sma = last_sma.iloc[0]
 
-        if pd.isna(last_sma):
-            return True
+        if not np.isfinite(last_sma) or last_sma <= 0:
+            raise DataQualityError([quality_issue("UNDEFINED_REGIME_SMA", as_of, "yfinance:^GSPC", field="SMA")])
 
         last_sma = float(last_sma)
 
@@ -287,12 +299,18 @@ class DataClient:
                         gate_sma_days=sma_days, gate_period=period,
                         gate_ticker="^GSPC", gate_adjusted=False)
         ok = self.sp500_above_200dma(as_of=as_of, sma_days=sma_days, period=period)
+        if ok is None:
+            return {"ok": None, "status": "invalid", "reason": "unknown_regime",
+                    "action": "UNCONFIRMED", "below_action": action_below,
+                    "diagnostics": self.regime_diagnostics}
         if ok:
             # Hier explizit action setzen, damit Caller nicht raten muss
-            return {"ok": True, "reason": "", "action": "PROCEED", "below_action": action_below}
+            return {"ok": True, "reason": "", "action": "PROCEED", "below_action": action_below,
+                    "diagnostics": getattr(self, "regime_diagnostics", [])}
 
         # Regime ist aktiv und nicht ok -> below_action anwenden
-        return {"ok": False, "reason": "sp500_below_200dma", "action": action_below, "below_action": action_below}
+        return {"ok": False, "reason": "sp500_below_200dma", "action": action_below, "below_action": action_below,
+                "diagnostics": getattr(self, "regime_diagnostics", [])}
 
     def load_prices(self, universe, as_of, period, adjusted=True):
         return self.get_prices(universe, as_of, period, adjusted)

@@ -4,6 +4,155 @@ from dataclasses import dataclass
 from typing import Sequence, Dict, Optional, Tuple, Callable, Iterable
 import pandas as pd
 from pathlib import Path
+import json
+import logging
+import numpy as np
+
+
+class DataQualityError(ValueError):
+    """An unconfirmed calculation, never a trading policy or a flat portfolio."""
+
+    def __init__(self, diagnostics):
+        self.diagnostics = sorted(diagnostics, key=lambda d: {"blocking":0,"exclusion":1}.get(d["severity"],2))
+        super().__init__("; ".join(d["code"] for d in self.diagnostics))
+
+
+def quality_issue(code, as_of, source, *, ticker=None, field="Close", severity="blocking", **details):
+    return dict(code=code, severity=severity, ticker=ticker, field=field,
+                as_of=str(as_of)[:10], source=source, **details)
+
+
+def write_quality_failure(cfg, kind, error):
+    """A separate invalid artifact; never overwrite a confirmed decision bundle."""
+    from .configuration_evidence import evidence_snapshot, observe_runtime
+    observe_runtime(cfg, kind, data_quality_status="invalid", decision_confirmed=False,
+                    data_quality=error.diagnostics)
+    payload = dict(status="invalid", decision_confirmed=False, action="UNCONFIRMED",
+                   diagnostics=error.diagnostics, configuration_evidence=evidence_snapshot(cfg))
+    folder = Path(cfg.save_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{kind}_data_quality_invalid.json"
+    path.write_text(json.dumps(payload, indent=2, default=str, allow_nan=False), encoding="utf-8")
+    logging.error("%s decision unconfirmed: %s", kind, error)
+
+
+def validate_price_index(frame, as_of, source):
+    """Check before any sorting, deduplication, filling or as-of clamping."""
+    def fail(code):
+        raise DataQualityError([quality_issue(code, as_of, source, field="date")])
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        fail("EMPTY_PRICES")
+    if not isinstance(frame.index, pd.DatetimeIndex):
+        # Daily ISO strings are supported, numeric epochs and multi-indices aren't.
+        if isinstance(frame.index, pd.MultiIndex) or pd.api.types.is_numeric_dtype(frame.index.dtype):
+            fail("INVALID_TIME_INDEX")
+    try:
+        idx = pd.DatetimeIndex(pd.to_datetime(frame.index)).tz_localize(None)
+    except (TypeError, ValueError):
+        fail("INVALID_TIME_INDEX")
+    if idx.hasnans or not idx.equals(idx.normalize()):
+        fail("INVALID_DAILY_TIMESTAMP")
+    if idx.has_duplicates:
+        fail("DUPLICATE_TIMESTAMP")
+    if not idx.is_monotonic_increasing:
+        fail("UNSORTED_TIMESTAMPS")
+    if frame.columns.has_duplicates:
+        fail("DUPLICATE_PRICE_COLUMN")
+    result = frame.copy()
+    result.index = idx
+    return result
+
+
+def session_prices(frame, as_of, source, calendar_name="XNYS"):
+    """Exclude diagnosed non-session rows before indicators or valuation returns."""
+    frame = validate_price_index(frame, as_of, source)
+    cutoff = pd.Timestamp(as_of).tz_localize(None).normalize()
+    frame = frame.loc[frame.index <= cutoff]
+    if frame.empty:
+        raise DataQualityError([quality_issue("MISSING_AS_OF", as_of, source, field="date")])
+    diagnostics = []
+    import exchange_calendars as xcals
+    try:
+        calendar = xcals.get_calendar(calendar_name, start=frame.index[0] - pd.Timedelta(days=7),
+                                      end=cutoff + pd.Timedelta(days=7))
+        effective = calendar.date_to_session(cutoff, direction="previous").tz_localize(None)
+        sessions = calendar.sessions_in_range(frame.index[0], cutoff).tz_localize(None)
+    except (ValueError, TypeError, OverflowError) as error:
+        raise DataQualityError([quality_issue("UNRESOLVED_CALENDAR", as_of, source,
+            field="date", detail=str(error))]) from error
+    if effective not in frame.index:
+        raise DataQualityError([quality_issue("MISSING_AS_OF", as_of, source, field="date",
+            effective_as_of=str(effective.date()))])
+    non_sessions = frame.index.difference(sessions)
+    if len(non_sessions):
+        diagnostics.append(quality_issue("NON_SESSION_OBSERVATION", as_of, source,
+            field="date", severity="warning", calendar=calendar_name,
+            dates=[str(d.date()) for d in non_sessions]))
+        frame = frame.loc[frame.index.isin(sessions)]
+    if effective != cutoff:
+        diagnostics.append(quality_issue("CLOSED_SESSION_AS_OF", as_of, source, field="date",
+            severity="warning", effective_as_of=str(effective.date()), calendar=calendar_name))
+    return frame, sessions, diagnostics
+
+
+def validate_prices(frame, tickers, as_of, required_rows, source, *, held=(), calendar_name="XNYS"):
+    """Check required session history and prices, without inventing replacements."""
+    frame, sessions, diagnostics = session_prices(frame, as_of, source, calendar_name)
+    if required_rows < 1:
+        raise DataQualityError([quality_issue("INVALID_HISTORY_WINDOW", as_of, source)])
+    window = frame.tail(required_rows)
+    valid = []
+    missing = sessions[sessions >= window.index[0]].difference(window.index)
+    if len(missing):
+        raise DataQualityError([quality_issue("UNRESOLVED_SESSION_GAP", as_of, source,
+            field="date", dates=[str(d.date()) for d in missing])])
+    for ticker in dict.fromkeys(tickers):
+        code = None
+        if ticker not in frame.columns:
+            code = "MISSING_TICKER"
+        elif not pd.api.types.is_numeric_dtype(window[ticker].dtype) or pd.api.types.is_bool_dtype(window[ticker].dtype):
+            code = "NONNUMERIC_PRICE"
+        elif len(window) < required_rows:
+            code = "INSUFFICIENT_HISTORY"
+        else:
+            values = window[ticker].to_numpy(dtype=float, na_value=np.nan)
+            if not np.isfinite(values).all():
+                code = "NONFINITE_PRICE"
+            elif (values <= 0).any():
+                code = "NONPOSITIVE_PRICE"
+        if code:
+            diagnostics.append(quality_issue(code, as_of, source, ticker=ticker,
+                severity="blocking" if ticker in held else "exclusion", required_rows=int(required_rows)))
+        else:
+            valid.append(ticker)
+    if any(d["severity"] == "blocking" for d in diagnostics) or not valid:
+        raise DataQualityError(diagnostics or [quality_issue("NO_VALID_CANDIDATES", as_of, source)])
+    for item in diagnostics:
+        logging.warning("Data quality exclusion: %s", item)
+    return frame.loc[:, valid], sorted(diagnostics, key=lambda d: d["severity"] == "warning")
+
+
+def require_confirmed_regime(decision, as_of):
+    action = decision.get("action")
+    expected = True if action == "PROCEED" else False
+    if (action not in ("PROCEED", "HOLD", "SELL") or decision.get("ok") is not expected
+            or decision.get("status") == "invalid"):
+        raise DataQualityError(decision.get("diagnostics") or [
+            quality_issue("UNKNOWN_REGIME", as_of, "^GSPC", field="Close/SMA")])
+    return action
+
+
+def sector_mapping(frame, ticker_column, sector_column):
+    """Conflicting identities stay explicitly unknown; never keep an arbitrary first row."""
+    groups, originals = {}, {}
+    for ticker, sector in zip(frame[ticker_column], frame[sector_column]):
+        if not isinstance(ticker, str) or not ticker.strip():
+            continue
+        ticker = ticker.strip().upper().replace(".", "-")
+        groups.setdefault(ticker, set()).add(_norm_sector(sector))
+        originals.setdefault(ticker, sector.strip() if isinstance(sector, str) else None)
+    return {ticker: originals[ticker] if len(values) == 1 and None not in values else None
+            for ticker, values in groups.items()}
 
 # ======= Kern-Parameter (wirken auf Ergebnis) =======
 @dataclass(frozen=True)
@@ -43,6 +192,7 @@ class CalcParams:
     dump_selection: bool = False
     dump_weights: bool = False
     dump_tag: str = ""
+    min_history_days: int = 0
 
 # Signaturen für die Injektionsfunktionen
 GetPricesFn  = Callable[[Sequence[str], str, str, bool], pd.DataFrame]
@@ -132,15 +282,15 @@ def slice_to_window(prices: pd.DataFrame, as_of: str, period: str) -> pd.DataFra
 def _norm_sector(sec) -> str | None:
     """
     Normalisiert Sektor-Strings, damit BT/RUN identische Keys verwenden.
-    None => "unbekannt" => NICHT sektor-limitiert.
+    None => unbekannt; bei aktiven Limits kein zulässiger Kandidat.
     """
-    if sec is None:
+    if not isinstance(sec, str):
         return None
     s = str(sec).strip()
     if not s:
         return None
     u = s.upper()
-    if u in ("UNKNOWN", "N/A", "NA", "NONE", "NULL"):
+    if u in ("UNKNOWN", "N/A", "NA", "NONE", "NULL", "NAN", "<NA>"):
         return None
     return u
 
@@ -189,6 +339,8 @@ def select_topk_buffer(
             continue
         if int(ranks[t]) <= cutoff:
             sec = _norm_sector(sectors.get(t))  # None, wenn unbekannt
+            if sec is None and p.use_sector_limits and p.max_per_sector:
+                continue
 
             # Alles was "unbekannt" ist, soll NICHT sektor-limitiert werden
             if sec is None or str(sec).strip().upper() in ("", "UNKNOWN", "N/A", "NA", "NONE"):
@@ -210,6 +362,8 @@ def select_topk_buffer(
         if t in picked:
             continue
         sec = _norm_sector(sectors.get(t))  # None, wenn unbekannt
+        if sec is None and p.use_sector_limits and p.max_per_sector:
+            continue
 
         # Alles was "unbekannt" ist, soll NICHT sektor-limitiert werden
         if sec is None or str(sec).strip().upper() in ("", "UNKNOWN", "N/A", "NA", "NONE"):
@@ -430,6 +584,8 @@ def select_topk(scores: pd.Series, keep: pd.Index,
     picked, per_sec = [], {}
     for t in s.index:
         sec = _norm_sector(sectors.get(t))
+        if sec is None:
+            continue
         if per_sec.get(sec, 0) >= int(p.max_per_sector):
             continue
         picked.append(t)
@@ -646,6 +802,15 @@ def calculate_portfolio(
     Liefert: (weights_dict, scores_series)
     """
     prices  = get_prices(universe, p.as_of, p.period, p.adjusted)
+    prices = validate_price_index(prices, p.as_of, "portfolio_prices")
+    prices = prices.loc[(prices.index <= pd.Timestamp(p.as_of).tz_localize(None)) &
+                        (prices.index >= pd.Timestamp(p.as_of).tz_localize(None) -
+                         pd.Timedelta(days=_period_to_days(p.period)))]
+    held = {t for t, w in (prev_weights or {}).items() if t != "CASH" and float(w) > 0}
+    required = max(max(p.score_days, 63) + 21, p.vol_days + 1, 100, p.min_history_days,
+                   p.sma_days if p.use_under_sma else 0)
+    prices, diagnostics = validate_prices(prices, list(dict.fromkeys([*universe, *sorted(held)])),
+        p.as_of, required, "portfolio_prices", held=held)
     close = prices
     try:
         close = close.loc[:pd.Timestamp(p.as_of).tz_localize(None)]
@@ -691,6 +856,18 @@ def calculate_portfolio(
     prices_eff = prices.loc[:asof_eff]  # konsistente Basis
 
     sectors = get_sectors(universe)
+    limits_active = bool(p.use_sector_limits and p.max_per_sector)
+    missing_sectors = [t for t in prices.columns if _norm_sector(sectors.get(t)) is None]
+    for ticker in missing_sectors:
+        diagnostics.append(quality_issue("UNKNOWN_SECTOR", p.as_of, "sector_metadata",
+            ticker=ticker, field="sector", severity=("blocking" if ticker in held else "exclusion")
+            if limits_active else "warning"))
+    if limits_active:
+        if held.intersection(missing_sectors):
+            raise DataQualityError(diagnostics)
+        prices_eff = prices_eff.drop(columns=missing_sectors)
+    if prices_eff.empty:
+        raise DataQualityError(diagnostics or [quality_issue("NO_VALID_CANDIDATES", p.as_of, "portfolio_prices")])
     if getattr(p, "dump_scores", False):
         watch = {"APH", "AVGO", "LRCX", "MPWR", "ORCL", "PLTR", "DASH", "EBAY", "GE", "HII", "IVZ", "TPR"}
         for t in sorted(watch):
@@ -717,6 +894,11 @@ def calculate_portfolio(
         names = select_topk_buffer(scores, keep, sectors, p, prev_holdings=prev_holdings)
     else:
         names = select_topk(scores, keep, sectors, p)
+    if not names:
+        raise DataQualityError(diagnostics + [quality_issue("NO_VALID_SELECTION", p.as_of, "portfolio_selection")])
+    scores.attrs["data_quality"] = diagnostics
+    for issue in diagnostics:
+        logging.warning("Data quality: %s", issue)
     if getattr(p, "dump_selection", False):
         _dump_selection(scores, keep, names, sectors, p, prev_holdings=prev_holdings)
 

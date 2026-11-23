@@ -10,6 +10,8 @@ import numpy as np
 import pandas as pd
 from pathlib import Path
 from aktien_oop.core_calc import CalcParams, calculate_portfolio, slice_to_window, _rank_desc_stable
+from .core_calc import (DataQualityError, quality_issue, validate_price_index, validate_prices,
+                        require_confirmed_regime, write_quality_failure, sector_mapping)
 
 import logging
 import json
@@ -292,11 +294,8 @@ class Runner:
                 raise ValueError("Datei leer")
             return ticks
         except Exception as e:
-            logging.warning(
-                "Konnte '%s' nicht laden (%s). Fallback: AAPL, MSFT, NVDA",
-                self.universe_file, e
-            )
-            return ["AAPL", "MSFT", "NVDA"]
+            raise DataQualityError([quality_issue("INVALID_UNIVERSE", getattr(self.cfg,"as_of",None),
+                str(self.universe_file), field="ticker", detail=str(e))]) from e
 
     def _load_sector_map(self) -> Dict[str, str]:
         """Lädt Ticker→Sektor aus cfg.sector_meta_file (falls vorhanden)."""
@@ -304,9 +303,7 @@ class Runner:
             df = pd.read_csv(self.universe_meta_file)
             if "ticker" not in df.columns or "sector" not in df.columns:
                 return {}
-            df["ticker"] = df["ticker"].astype(str).map(normalize_ticker)
-            df = df.dropna(subset=["ticker", "sector"]).drop_duplicates(subset=["ticker"])
-            return dict(zip(df["ticker"], df["sector"]))
+            return sector_mapping(df, "ticker", "sector")
         except Exception as e:
             logging.info("Kein/ungültiges Sektor-Meta gefunden (%s) – Sektor-Limits ggf. inaktiv.", e)
             return {}
@@ -510,6 +507,15 @@ class Runner:
     # Main
     # ---------------------------
     def run(self) -> None:
+        observe_runtime(self.cfg, "RUN", core_invoked=False, decision=None,
+                        data_quality_status="pending", data_quality=[])
+        try:
+            return self._run_validated()
+        except DataQualityError as error:
+            write_quality_failure(self.cfg, "RUN", error)
+            raise
+
+    def _run_validated(self) -> None:
 
         # optional: run_id einmalig
         setup_logging(self.cfg.verbose, lib_debug=self.cfg.lib_debug, log_file=self.cfg.save_dir / "run.log")
@@ -571,6 +577,9 @@ class Runner:
 
         tickers = self.load_tickers()
         sector_map = self._load_sector_map()
+        if bool(getattr(self.cfg, "use_sector_limits", True)) and self.cfg.sector_limits:
+            raise DataQualityError([quality_issue("UNSUPPORTED_SPECIFIC_SECTOR_LIMITS", as_of_str,
+                "configuration", field="sector_limits")])
         observe_runtime(self.cfg, "RUN", universe_tickers=sorted(tickers),
                         universe_file=str(self.universe_file),
                         sector_meta_file=str(self.universe_meta_file),
@@ -601,6 +610,7 @@ class Runner:
         # Markt-Regime-Filter (S&P 500 > 200DMA?)
         # --- Regime (zentral, as-of-korrekt) ---
         decision = self.data.regime_decision(self.cfg, as_of_str)
+        require_confirmed_regime(decision, as_of_str)
 
         if not decision["ok"]:
             logging.warning("Regime: %s | action=%s", decision["reason"], decision["action"])
@@ -626,7 +636,7 @@ class Runner:
         # === Core-Calc Callbacks ===
         def _get_prices(universe, as_of, period, adjusted):
             px = self.data.load_prices(universe, as_of, period, adjusted)
-            return slice_to_window(px, as_of, period)
+            return px  # Core validates raw data before slicing or normalisation.
 
         def _get_sectors(universe):
             # identische Meta wie oben geladen (sector_map)
@@ -683,16 +693,10 @@ class Runner:
         # --- DEBUG: Preismatrix prüfen ---
         probe = _get_prices(tickers, params.as_of, params.period, params.adjusted)
         if probe is None or probe.empty:
-            logging.error("Price matrix EMPTY. universe=%d as_of=%s period=%s adjusted=%s",
-                          len(tickers), params.as_of, params.period, params.adjusted)
-            return  # oder sauber weiterhandlen
+            raise DataQualityError([quality_issue("EMPTY_PRICES", params.as_of, "portfolio_prices")])
         else:
+            probe = validate_price_index(probe, params.as_of, "portfolio_prices")
             last_dt = probe.index.max()
-            if pd.Timestamp(params.as_of) > last_dt:
-                logging.warning("as_of=%s nicht im Price-Index. Verwende last_dt=%s",
-                                params.as_of, last_dt.date())
-                # >>> as_of auf letzten vorhandenen Börsentag setzen <<<
-                params = dataclasses.replace(params,  as_of=last_dt)  # bei @dataclass(frozen=False/frozen=True mit replace)
 
             first_dt = probe.index.min()
             non_na_cols = int((probe.notna().any(axis=0)).sum())
@@ -706,20 +710,25 @@ class Runner:
         decision = self.data.regime_decision(self.cfg, as_of_regime)
         logging.info("[DBG][REGIME][RUN] as_of=%s decision=%s", as_of_regime, decision)
 
-        action = str(decision.get("action", "PROCEED") or "PROCEED").upper()
+        action = require_confirmed_regime(decision, as_of_regime)
         # ------------------------
 
         observe_runtime(self.cfg, "RUN", params, decision=decision,
-                        core_invoked=action not in ("HOLD", "SELL"),
                         core_params_constructed=True)
         # Jetzt erst der Core-Call:
         if action == "PROCEED":
+            observe_runtime(self.cfg, "RUN", core_invoked=True)
             weights, scores = calculate_portfolio(
                 tickers, params, _get_prices, _get_sectors, prev_holdings=prev_holdings, prev_weights=old_w
             )
         else:
             # HOLD / SELL -> kein Core Call
             scores = None
+            held = [t for t, w in old_w.items() if t != "CASH" and float(w) > 0]
+            if action == "HOLD" and prev_snapshot is None:
+                raise DataQualityError([quality_issue("UNKNOWN_PREVIOUS_STATE", as_of_regime, "positions", field="holdings")])
+            if held:
+                validate_prices(probe, held, as_of_regime, 1, "portfolio_prices", held=held)
             if action == "HOLD":
                 # Portfolio unverändert weiterführen
                 weights = dict(old_w)  # old_w ist dein Snapshot BEFORE as_of
@@ -729,10 +738,10 @@ class Runner:
                 else:
                     weights = {}
             else:
-                # defensiver Fallback
-                weights, scores = calculate_portfolio(
-                    tickers, params, _get_prices, _get_sectors, prev_holdings=prev_holdings, prev_weights=old_w
-                )
+                raise DataQualityError([quality_issue("UNKNOWN_REGIME", as_of_regime, "regime")])
+
+        observe_runtime(self.cfg, "RUN", data_quality_status="valid",
+                        data_quality=[] if scores is None else scores.attrs.get("data_quality", []))
 
         debug_dir = Path("aktien_oop/debug")
         debug_dir.mkdir(exist_ok=True, parents=True)

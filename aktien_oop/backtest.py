@@ -20,6 +20,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, Dict, Tuple, Any
 from aktien_oop.core_calc import CalcParams, calculate_portfolio, _rank_desc_stable
+from .core_calc import (DataQualityError, quality_issue, validate_price_index, validate_prices,
+                        require_confirmed_regime, write_quality_failure, sector_mapping, session_prices)
 from aktien_oop.data_client import DataClient
 from .config import Config
 
@@ -209,15 +211,7 @@ def load_sector_map(path: Optional[str]) -> Dict[str, str]:
         s = s.replace(".", "-")
         return s
 
-    tmp = df[[c_ticker, c_sector]].copy()
-    tmp.columns = ["ticker", "sector"]
-    tmp["ticker"] = tmp["ticker"].map(_norm_ticker)
-    tmp["sector"] = tmp["sector"].astype(str).str.strip()
-
-    tmp = tmp.dropna(subset=["ticker", "sector"])
-    tmp = tmp.drop_duplicates(subset=["ticker"])
-
-    return dict(zip(tmp["ticker"], tmp["sector"]))
+    return sector_mapping(df, c_ticker, c_sector)
 
 
 def _cfg_get(cfg, dotted: str, default=None):
@@ -276,7 +270,13 @@ def _download_close_uncached(tickers, start, end, verbose=False) -> pd.DataFrame
                 print(f"   {t}: fehlgeschlagen ({last_err})", flush=True)
             continue
 
-        s = df["Close"].astype(float)
+        df = validate_price_index(df, end, f"yfinance:{t}")
+        close = df["Close"]
+        if isinstance(close, pd.DataFrame):
+            if close.shape[1] != 1:
+                raise DataQualityError([quality_issue("AMBIGUOUS_CLOSE", end, f"yfinance:{t}")])
+            close = close.iloc[:, 0]
+        s = pd.to_numeric(close, errors="coerce")
         s.name = t
         cols[t] = s
 
@@ -501,11 +501,28 @@ def _apply_exposures(series: pd.Series,
     if series.empty:
         return series
     exp = pd.Series(1.0, index=series.index)
-    if regime_on and bm_s is not None and bm_sma is not None:
-        sig = (bm_s.reindex(exp.index) >= bm_sma.reindex(exp.index)).fillna(True)
+    if regime_on:
+        if bm_s is None or bm_sma is None:
+            raise DataQualityError([quality_issue("MISSING_LEGACY_EXPOSURE", exp.index[-1], "exposure_benchmark")])
+        history = bm_s.attrs.get("required_history")
+        close, sma = bm_s.reindex(exp.index), bm_sma.reindex(exp.index)
+        if history:
+            # Validate the raw history used by each actually applied signal;
+            # never drop an invalid historical observation to repair its SMA.
+            for day in exp.index:
+                checked, _ = validate_prices(bm_s.to_frame("benchmark"), ["benchmark"], day,
+                    int(history), "exposure_benchmark", held={"benchmark"},
+                    calendar_name=bm_s.attrs["calendar"])
+                effective = checked.index[-1]
+                close.loc[day], sma.loc[day] = checked.iloc[-1, 0], bm_sma.loc[effective]
+        if not (np.isfinite(close).all() and np.isfinite(sma).all() and (close > 0).all() and (sma > 0).all()):
+            raise DataQualityError([quality_issue("UNKNOWN_LEGACY_EXPOSURE", exp.index[-1], "exposure_benchmark", field="Close/SMA")])
+        sig = close >= sma
         exp = exp * (sig.astype(float) * (1.0 - float(regime_low)) + float(regime_low))
-    if vt_on and vt_exp is not None:
-        exp = exp * vt_exp.reindex(exp.index).fillna(1.0)
+    if vt_on:
+        if vt_exp is None or not np.isfinite(vt_exp.reindex(exp.index)).all():
+            raise DataQualityError([quality_issue("UNKNOWN_VOL_TARGET", exp.index[-1], "exposure_benchmark", field="volatility")])
+        exp = exp * vt_exp.reindex(exp.index)
     return series * exp
 
 def apply_exposures_and_cash(
@@ -567,6 +584,15 @@ class Backtester:
             print(msg)
 
     def run(self):
+        observe_runtime(self.cfg, "BT", core_invoked=False, decision=None,
+                        data_quality_status="pending", data_quality=[])
+        try:
+            return self._run_validated()
+        except DataQualityError as error:
+            write_quality_failure(self.cfg, "BT", error)
+            raise
+
+    def _run_validated(self):
         print(f"[BT] version={__BT_VERSION__}")
         # --- Self-fingerprint: sicherstellen, dass wir denselben Code sehen ---
         try:
@@ -663,18 +689,20 @@ class Backtester:
 
         # 1) Daten laden
         px = download_close(tickers, self.cfg.start, self.cfg.end, verbose=self.cfg.verbose)
-        # Index säubern und sortieren
-        px.index = pd.to_datetime(px.index).tz_localize(None)
-        px = px[~px.index.duplicated()].sort_index()
+        px = validate_price_index(px, self.cfg.end, "backtest_prices")
         # Spalten normalisieren (MultiIndex → Ticker), dann str
         px = _normalize_price_columns(px)
         # Spaltennamen als str (verhindert seltsame Joins)
         px.columns = px.columns.astype(str)
+        px, _, price_diagnostics = session_prices(px, self.cfg.end, "backtest_prices")
+        observe_runtime(self.cfg, "BT", price_data_quality=price_diagnostics)
 
         if px.empty:
             print("Keine Preisdaten geladen.")
             return
-        feats = compute_features(px)
+        numeric_columns = [c for c in px.columns if pd.api.types.is_numeric_dtype(px[c].dtype)
+                           and not pd.api.types.is_bool_dtype(px[c].dtype)]
+        feats = compute_features(px[numeric_columns])
 
         # --- Regime-Filter vorbereiten (optional) ---
         regime_on = bool(getattr(self.cfg, "require_above_sma", False))
@@ -682,18 +710,28 @@ class Backtester:
         bm_sma = None
         if regime_on:
             bm_tk = self.cfg.benchmark_ticker or "SXR8.DE"
+            exposure_calendar = {"SXR8.DE":"XETR", "SPY":"XNYS", "^GSPC":"XNYS"}.get(bm_tk)
+            if exposure_calendar is None:
+                raise DataQualityError([quality_issue("UNSUPPORTED_EXPOSURE_CALENDAR", self.cfg.end,
+                    bm_tk, field="calendar")])
             bm_px = download_close([bm_tk], self.cfg.start, self.cfg.end, verbose=False, data_kind="benchmark", benchmark_symbol=bm_tk)
             bm_px = _normalize_price_columns(bm_px)
             if not bm_px.empty:
-                s = bm_px.iloc[:, 0].astype(float).dropna()
+                bm_px = validate_price_index(bm_px, self.cfg.end, "exposure_benchmark")
+                bm_px, bm_diagnostics = validate_prices(bm_px, [bm_px.columns[0]],
+                    self.cfg.end, 1, "exposure_benchmark", held={bm_px.columns[0]}, calendar_name=exposure_calendar)
+                observe_runtime(self.cfg, "BT", exposure_data_quality=bm_diagnostics)
+                s = bm_px.iloc[:, 0].copy()
                 s.index = pd.to_datetime(s.index).tz_localize(None)
                 s = s[~s.index.duplicated()].sort_index()
                 # Zeitbasiertes Rolling: letzte N Kalendertage
                 N = int(self.cfg.regime_sma_days)
                 sma = s.rolling(window=N).mean()
+                s.attrs["required_history"] = N
+                s.attrs["calendar"] = exposure_calendar
                 bm_s, bm_sma = s, sma
             else:
-                regime_on = False
+                raise DataQualityError([quality_issue("MISSING_LEGACY_EXPOSURE", self.cfg.end, "exposure_benchmark")])
 
         vt_on = bool(getattr(self.cfg, "vol_target_ann", None))
         vt_exp = None
@@ -770,25 +808,23 @@ class Backtester:
             verbose=False
         )
         prices_all = _normalize_price_columns(prices_all)
-        prices_all.index = pd.to_datetime(prices_all.index).tz_localize(None)
-        prices_all = prices_all[~prices_all.index.duplicated()].sort_index().ffill()
+        prices_all = validate_price_index(prices_all, self.cfg.end, "backtest_preload")
 
         # 2.5) Returns & SMAs EINMAL berechnen
-        rets_all = prices_all.pct_change().replace([np.inf, -np.inf], np.nan).fillna(0.0)
-        sma200_all = prices_all.rolling(200, min_periods=1).mean()
-        sma100_all = prices_all.rolling(100, min_periods=1).mean()  # falls du 100d brauchst
+        numeric_preload = prices_all.select_dtypes(include="number")
+        rets_all = numeric_preload.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
+        sma200_all = numeric_preload.rolling(200, min_periods=1).mean()
+        sma100_all = numeric_preload.rolling(100, min_periods=1).mean()
 
         # 2.6) valid_cols_preload ableiten (genug Historie + nicht nur NaN)
-        min_hist_days = 252  # anpassen, falls du eine andere Mindesthistorie willst
-        have_hist = (prices_all.notna().rolling(min_hist_days, min_periods=min_hist_days).sum().iloc[
-                         -1] >= min_hist_days)
-        valid_cols_preload = [c for c in prices_all.columns if bool(have_hist.get(c, False))]
+        # Eligibility belongs to the common Core at each as-of, with diagnostics.
+        valid_cols_preload = list(prices_all.columns)
 
         # 2.7) Alles auf valid_cols_preload „trimmen“ (Konsistenz)
         prices_all = prices_all[valid_cols_preload]
-        rets_all = rets_all[valid_cols_preload]
-        sma200_all = sma200_all[valid_cols_preload]
-        sma100_all = sma100_all[valid_cols_preload]
+        rets_all = rets_all.reindex(columns=valid_cols_preload)
+        sma200_all = sma200_all.reindex(columns=valid_cols_preload)
+        sma100_all = sma100_all.reindex(columns=valid_cols_preload)
         secmap = {t: secmap_pre.get(t, "UNKNOWN") for t in valid_cols_preload}  # <- ab hier 'secmap' verfügbar
         observe_runtime(self.cfg, "BT", universe_tickers=sorted(self.tickers),
                         universe_file=str(self.universe_file),
@@ -802,9 +838,21 @@ class Backtester:
             # Nächsten Stichtag gleich bestimmen
             d_next = rdates[i + 1] if i + 1 < len(rdates) else pd.Timestamp(self.cfg.end)
 
+            def validate_interval(weights):
+                held = [t for t, w in weights.items() if t != "CASH" and float(w) > 0]
+                if held:
+                    interval = px.loc[d:d_next]
+                    validate_prices(interval, held, d_next, len(interval), "backtest_valuation", held=held)
+                    returns = feats["rets"].loc[(feats["rets"].index > d) &
+                                               (feats["rets"].index <= d_next), held]
+                    if not np.isfinite(returns.to_numpy(dtype=float)).all():
+                        raise DataQualityError([quality_issue("NONFINITE_VALUATION_RETURN", d_next,
+                            "backtest_valuation", field="return")])
+
             # Nur jeden n-ten Termin handeln?
             n = int(getattr(self.cfg, "rebalance_every_n", 1) or 1)
             if n > 1 and (i % n) != 0:
+                validate_interval(cur_weights.to_dict())
                 observe_runtime(self.cfg, "BT", as_of=d.strftime("%Y-%m-%d"),
                                 core_invoked=False, core_params_constructed=False,
                                 decision=None, cadence_skipped=True)
@@ -922,13 +970,7 @@ class Backtester:
                 continue
 
             # Universum mit genügend Historie
-            valid_cols_asof = []
-            for t in px.columns:
-                seg = px.loc[:d, t].dropna()
-                if len(seg) >= self.cfg.min_history_days:
-                    valid_cols_asof.append(t)
-            if not valid_cols_asof:
-                continue
+            valid_cols_asof = list(universe_all)
 
             # Scoring + Filter
             # === Rebalance via Core (einheitlicher Pfad) ===
@@ -964,7 +1006,7 @@ class Backtester:
                 _start = _idx[_idx.get_indexer([_start], method="backfill")[0]]
                 _end = _idx[_idx.get_indexer([_asof], method="pad")[0]]
 
-                frame = prices_all.loc[_start:_end, list(tickers)].copy()
+                frame = prices_all.loc[_start:_end].reindex(columns=list(tickers)).copy()
                 return frame
 
             def _to_ts(x):
@@ -982,6 +1024,7 @@ class Backtester:
                 adjusted=bool(adjusted),
                 score_days=int(score_days),
                 vol_days=int(vol_days),
+                min_history_days=int(self.cfg.min_history_days),
 
                 # Filter
                 use_under_sma=bool(getattr(self.cfg, "use_under_sma", False)),
@@ -1023,10 +1066,16 @@ class Backtester:
                             cost_bps=self.cfg.cost_bps, slippage_bps=self.cfg.slippage_bps,
                             sizing="equal_initial_weights", turnover_cap_effect="legacy_cost_only")
             decision = self.data.regime_decision(self.cfg, _asof_str)
-            observe_runtime(self.cfg, "BT", core_invoked=bool(decision["ok"]),
-                            decision=decision, core_params_constructed=True, cadence_skipped=False)
+            observe_runtime(self.cfg, "BT", core_invoked=False, decision=decision)
+            action = require_confirmed_regime(decision, _asof_str)
+            observe_runtime(self.cfg, "BT", core_params_constructed=True, cadence_skipped=False)
             print(f"[DBG][REGIME] as_of={_asof_str} decision={decision}")
             if not decision["ok"]:
+                if action == "HOLD" and not _old_weights_snapshot:
+                    raise DataQualityError([quality_issue("UNKNOWN_PREVIOUS_STATE", _asof_str, "positions", field="holdings")])
+                held = [t for t, w in _old_weights_snapshot.items() if t != "CASH" and float(w) > 0]
+                if held:
+                    validate_prices(prices_all, held, _asof_str, 1, "backtest_preload", held=held)
                 if decision["action"] == "HOLD":
                     new_w_dict = _old_weights_snapshot.copy()
                     scores_ser = None  # kann None bleiben; optional
@@ -1039,6 +1088,7 @@ class Backtester:
                 # und dann NICHT calculate_portfolio callen
             else:
                 # 4) Core-Call (Selektion/Ranks/Scores)
+                observe_runtime(self.cfg, "BT", core_invoked=True)
                 new_w_dict, scores_ser = calculate_portfolio(
                     universe,
                     cp,
@@ -1047,6 +1097,10 @@ class Backtester:
                     prev_holdings=prev_holdings,
                     prev_weights=_old_weights_snapshot,
                 )
+
+            validate_interval(new_w_dict)
+            observe_runtime(self.cfg, "BT", data_quality_status="valid",
+                            data_quality=[] if scores_ser is None else scores_ser.attrs.get("data_quality", []))
 
             self._dbg(
                 f"[BT/DBG] core_new_w_len={len(new_w_dict)} "
@@ -1556,9 +1610,10 @@ def _normalize_price_columns(df: pd.DataFrame) -> pd.DataFrame:
             keep_level = df.columns.nlevels - 1
             drop_levels = [i for i in range(df.columns.nlevels) if i != keep_level]
             df = df.droplevel(drop_levels, axis=1)
-    # 3) Strings + Dedupe
+    # Duplicate identities are ambiguous and must not be silently collapsed.
     df.columns = df.columns.astype(str)
-    df = df.loc[:, ~df.columns.duplicated()]
+    if df.columns.has_duplicates:
+        raise DataQualityError([quality_issue("DUPLICATE_PRICE_COLUMN", "", "backtest_prices")])
     return df
 
 def _now_local_str(tz_name: str = "Europe/Berlin"):

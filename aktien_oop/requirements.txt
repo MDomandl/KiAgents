@@ -3,3 +3,4 @@ numpy
 pandas
 scikit-learn
 matplotlib
+exchange-calendars>=4.5,<5
