@@ -1,8 +1,140 @@
 # rebalance.py
+from dataclasses import dataclass
 from typing import Optional, Dict
+
+from .core_calc import DataQualityError, prices_through, quality_issue, validate_price_index
 import pandas as pd
 import numpy as np
 from .store import PortfolioStore   # relativ, falls du als Paket startest
+
+TRADING_VENUE = "XNYS"
+TRADING_TIMEZONE = "America/New_York"
+
+
+def daily_bar_available_at(session, timezone=TRADING_TIMEZONE):
+    """Use the next local day for daily bars without a final-publication timestamp."""
+    next_day = pd.Timestamp(session).tz_localize(None).normalize() + pd.Timedelta(days=1)
+    return next_day.tz_localize(timezone).tz_convert("UTC")
+
+
+def observation_time(as_of, now):
+    """Date-only requests represent the end of that local day, capped by the clock."""
+    if as_of is None or as_of == "":
+        return now
+    value = pd.Timestamp(as_of)
+    if pd.isna(value):
+        raise ValueError("as_of must be a valid date or timestamp")
+    if value.tzinfo is None:
+        if len(str(as_of).strip()) == 10:
+            return min(daily_bar_available_at(value), now)
+        value = value.tz_localize(TRADING_TIMEZONE)
+    return min(value.tz_convert("UTC"), now)
+
+
+def observation_day(timestamp):
+    return timestamp.tz_convert(TRADING_TIMEZONE).tz_localize(None).normalize()
+
+
+def latest_complete_session(calendar, timestamp):
+    day = timestamp.tz_convert(calendar.tz).tz_localize(None).normalize()
+    session = calendar.date_to_session(day, direction="previous").tz_localize(None)
+    if timestamp < daily_bar_available_at(session, calendar.tz):
+        session = calendar.previous_session(session).tz_localize(None)
+    return session
+
+
+def cadence_period(day, frequency):
+    if frequency not in ("weekly", "monthly"):
+        raise ValueError(f"Unsupported rebalance frequency: {frequency}")
+    return pd.Timestamp(day).to_period("W-SUN" if frequency == "weekly" else "M")
+
+
+def scheduled_signal_days(calendar, start, end, frequency):
+    period_end = cadence_period(end, frequency).end_time.normalize()
+    sessions = calendar.sessions_in_range(start, period_end).tz_localize(None)
+    last_days = {}
+    for session in sessions:
+        last_days[cadence_period(session, frequency)] = session
+    return [day for day in last_days.values() if day <= end]
+
+
+@dataclass(frozen=True)
+class RebalanceTime:
+    signal_as_of: pd.Timestamp
+    decision_time: pd.Timestamp
+    execution_date: pd.Timestamp
+    execution_time: pd.Timestamp
+
+    def evidence(self, status):
+        return {
+            "signal_as_of": self.signal_as_of.date().isoformat(),
+            "decision_time": self.decision_time.isoformat(),
+            "execution_date": self.execution_date.date().isoformat(),
+            "execution_time": self.execution_time.isoformat(),
+            "execution_status": status,
+            "price_history_provenance": "provider_point_in_time_unverified",
+            "binding_eligible": False,
+        }
+
+
+def rebalance_time(calendar, signal_day):
+    signal_day = pd.Timestamp(signal_day)
+    decision = daily_bar_available_at(signal_day, calendar.tz)
+    execution = calendar.next_session(signal_day)
+    close = calendar.session_close(execution)
+    while close <= decision:
+        execution = calendar.next_session(execution)
+        close = calendar.session_close(execution)
+    return RebalanceTime(signal_day, decision, execution.tz_localize(None), close)
+
+
+def validate_trading_symbols(symbols, as_of):
+    # Yahoo uses dotted venue suffixes. A US share class such as BRK.B is also supported.
+    unsupported = sorted({ticker for ticker in symbols
+                          if "." in ticker and ticker.rsplit(".", 1)[1].upper() not in {"A", "B"}})
+    if unsupported:
+        raise DataQualityError([quality_issue("UNSUPPORTED_TRADING_CALENDAR", as_of, "rebalance",
+            field="calendar", tickers=unsupported, supported_calendar=TRADING_VENUE)])
+
+
+def validate_execution_prices(frame, event, old_weights, new_weights):
+    """Validate at the fixed execution close, including prices for exits."""
+    required = sorted({ticker for weights in (old_weights, new_weights)
+                       for ticker, weight in weights.items() if ticker != "CASH" and weight > 0})
+    if not required:
+        return
+    day = event.execution_date
+    validate_trading_symbols(required, day)
+    if isinstance(frame, pd.DataFrame) and not frame.empty:
+        bounded = prices_through(frame, day)
+        if not bounded.empty:
+            frame = validate_price_index(bounded, day, "execution_prices")
+            row = frame.reindex(index=[day], columns=required).iloc[0]
+        else:
+            row = pd.Series(index=required, dtype=float)
+    else:
+        row = pd.Series(index=required, dtype=float)
+    issues = []
+    for ticker, price in row.items():
+        if (not isinstance(price, (int, float, np.integer, np.floating)) or
+                isinstance(price, (bool, np.bool_)) or not np.isfinite(price) or price <= 0):
+            issues.append(quality_issue("MISSING_OR_INVALID_EXECUTION_PRICE", day, "execution_prices",
+                                        ticker=ticker, signal_as_of=event.signal_as_of.date().isoformat()))
+    if issues:
+        raise DataQualityError(issues)
+
+
+def write_pending_timing(save_dir, kind, event, weights, **details):
+    import json
+    from pathlib import Path
+
+    metadata = event.evidence("pending")
+    folder = Path(save_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    filename = folder / f"{kind}_timing_pending_{metadata['signal_as_of']}.json"
+    filename.write_text(json.dumps(dict(metadata, decision_confirmed=False, target_weights=weights,
+                                        **details), indent=2, allow_nan=False), encoding="utf-8")
+
 
 class Rebalancer:
     def __init__(self, store: PortfolioStore, top_k: int, buffer_k: int, force: bool):
@@ -16,12 +148,6 @@ class Rebalancer:
         if total == 0 or np.isnan(total):
             return pd.Series([np.nan] * len(df_sel), index=df_sel.index)
         return (inv / total * 100).round(2)
-
-    def should_rebalance(self) -> bool:
-        if self.force: return True
-        last = pd.to_datetime(self.store.last_rebalance_time(), errors="coerce")
-        if pd.isna(last): return True
-        return last.strftime("%Y-%m") != pd.Timestamp.now().strftime("%Y-%m")
 
     @staticmethod
     def _sector_of(ticker: str, sector_map: dict[str, str]) -> str:

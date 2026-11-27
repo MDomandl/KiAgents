@@ -159,6 +159,7 @@ class Config:
     decisions_dir: Path = PKG_ROOT / "decisions"
     decision_prefix: str = "RUN"  # Runner schreibt RUN_*.json
     as_of: str = ""
+    execution_as_of: str | None = None
     max_lookback_days: int = 360  # Sicherheits-Puffer, falls as_of genutzt wird
     max_active_names: int = 8
 
@@ -240,6 +241,8 @@ class Config:
 
         ap.add_argument("--as-of", type=str, default=None,
                         help="Stichtag YYYY-MM-DD; wenn gesetzt, lädt der Runner Daten mit start/end statt period")
+        ap.add_argument("--execution-as-of", type=str, default=None,
+                        help="Optionaler späterer Beobachtungszeitpunkt für das gewählte Signal")
         ap.add_argument("--period", type=str, default=None,
                         help="Fallback-Period (z. B. 400d), wenn --as-of nicht gesetzt ist")
         ap.add_argument("--max-lookback-days", dest="max_lookback_days", type=int)
@@ -370,7 +373,10 @@ class Config:
             buffer_k=_coalesce(args.buffer_k, d.get("buffer_k"), cls.buffer_k),
             rebalance_frequency=_coalesce(
                 args.rebalance_frequency,
-                reb_cfg.get("frequency", d.get("rebalance_frequency", d.get("rebalance"))),
+                reb_cfg.get("frequency"),
+                d.get("rebalance_frequency"),
+                d.get("frequency"),
+                d.get("rebalance") if isinstance(d.get("rebalance"), str) else None,
                 cls.rebalance_frequency,
             ),
 
@@ -408,6 +414,7 @@ class Config:
             lib_debug=_bool_merge(args.lib_debug, "lib_debug", cls.lib_debug),
             force_rebalance=_bool_merge(args.force_rebalance, "force_rebalance", cls.force_rebalance),
             as_of=as_of,
+            execution_as_of=args.execution_as_of or core_cfg.get("execution_as_of") or d.get("execution_as_of"),
             period=period,
             max_lookback_days=max_lookback_days,
             max_active_names=_coalesce(args.max_active_names,

@@ -59,6 +59,7 @@ def test_backtest_writes_empty_position_snapshot_with_stable_schema(tmp_path, mo
     assert positions.empty
     assert positions.columns.tolist() == [
         "as_of",
+        "execution_date",
         "ticker",
         "weight",
         "score",

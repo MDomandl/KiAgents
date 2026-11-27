@@ -9,9 +9,12 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from numbers import Real
 from typing import Callable, Iterable
 
 import pandas as pd
+
+from .rebalance import daily_bar_available_at
 
 SCHEMA_VERSION = 1
 
@@ -44,12 +47,15 @@ class MarketDataRequest:
     adjusted: bool = True
     benchmark_symbol: str | None = None
     allow_missing_tickers: bool = False
+    final_timezone: str | None = None
+    exact_close: bool = False
 
     @classmethod
     def build(cls, *, data_kind: str, tickers: Iterable[str], start=None, end=None,
               period: str | None = None, as_of=None, adjusted: bool = True,
               benchmark_symbol: str | None = None,
-              allow_missing_tickers: bool = False) -> "MarketDataRequest":
+              allow_missing_tickers: bool = False,
+              final_timezone: str | None = None, exact_close: bool = False) -> "MarketDataRequest":
         benchmark = str(benchmark_symbol).strip().upper() if benchmark_symbol else None
         return cls(
             data_kind=str(data_kind).strip().lower(),
@@ -61,6 +67,8 @@ class MarketDataRequest:
             adjusted=bool(adjusted),
             benchmark_symbol=benchmark,
             allow_missing_tickers=bool(allow_missing_tickers),
+            final_timezone=final_timezone,
+            exact_close=exact_close,
         )
 
     def key_payload(self) -> dict:
@@ -105,13 +113,16 @@ class MarketDataCache:
             return cached.copy()
 
         self._log("MISS", request, path)
+        started_at = datetime.now(timezone.utc)
         frame = loader()
         ok, reason = self._validate_frame(frame, request)
+        if isinstance(frame, pd.DataFrame) and not frame.empty and not self._final_bar(frame, request, started_at):
+            self._warn(f"daily close not final at retrieval: {path}")
+            return None
         if not ok:
             self._warn(f"download result not cached: {reason}; key={build_cache_key(request)}")
             return frame
-
-        self._write(path, request, frame)
+        self._write(path, request, frame, started_at)
         self._log("STORE", request, path)
         return frame.copy()
 
@@ -135,15 +146,29 @@ class MarketDataCache:
         if not ok:
             self._warn(f"incomplete/invalid data ignored: {reason}; path={path}")
             return None
+        if not self._final_bar(frame, request, metadata.get("retrieval_started_at", metadata.get("created_at"))):
+            self._warn(f"cached daily close not final at retrieval: {path}")
+            return None
         return frame
 
-    def _write(self, path: Path, request: MarketDataRequest, frame: pd.DataFrame) -> None:
+    @staticmethod
+    def _final_bar(frame, request, timestamp):
+        if request.final_timezone is None:
+            return True
+        try:
+            latest = pd.DatetimeIndex(pd.to_datetime(frame.index)).max()
+            return pd.Timestamp(timestamp) >= daily_bar_available_at(latest, request.final_timezone)
+        except (TypeError, ValueError):
+            return False
+
+    def _write(self, path: Path, request: MarketDataRequest, frame: pd.DataFrame, started_at) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "metadata": {
                 **request.key_payload(),
                 "cache_key": build_cache_key(request),
                 "created_at": datetime.now(timezone.utc).isoformat(),
+                "retrieval_started_at": started_at.isoformat(),
             },
             "frame": frame,
         }
@@ -195,6 +220,17 @@ class MarketDataCache:
             return False, "no valid dates"
         first = idx.min().normalize()
         last = idx.max().normalize()
+        if request.exact_close:
+            if not request.as_of:
+                return False, "exact close requires as_of"
+            close = frame.loc[pd.to_datetime(frame.index).tz_localize(None) == pd.Timestamp(request.as_of)]
+            required = ["Close"] if request.data_kind == "ohlc" else list(request.tickers)
+            if len(close) != 1 or not all(ticker in close.columns for ticker in required):
+                return False, "missing exact execution close"
+            prices = close[required].iloc[0]
+            if not all(isinstance(price, Real) and not isinstance(price, bool)
+                       and 0 < price < float("inf") for price in prices):
+                return False, "invalid exact execution close"
         if request.start:
             start = pd.Timestamp(request.start)
             if first > start + pd.Timedelta(days=7):

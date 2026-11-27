@@ -63,23 +63,41 @@ def validate_price_index(frame, as_of, source):
     return result
 
 
+def prices_through(frame, as_of):
+    """Bound a daily input before validating its historical contents."""
+    if isinstance(frame, pd.DataFrame) and isinstance(frame.index, pd.DatetimeIndex):
+        cutoff = pd.Timestamp(as_of).tz_localize(None).normalize()
+        days = frame.index.tz_localize(None).normalize()
+        return frame.loc[days.isna() | (days <= cutoff)].infer_objects()
+    return frame
+
+
+def trading_calendar(name, start, end, source):
+    import exchange_calendars as xcals
+
+    try:
+        return xcals.get_calendar(name, start=pd.Timestamp(start) - pd.Timedelta(days=7),
+                                  end=pd.Timestamp(end) + pd.Timedelta(days=40))
+    except (ValueError, TypeError, OverflowError) as error:
+        raise DataQualityError([quality_issue("UNRESOLVED_CALENDAR", end, source,
+            field="date", calendar=name, detail=str(error))]) from error
+
+
 def session_prices(frame, as_of, source, calendar_name="XNYS"):
     """Exclude diagnosed non-session rows before indicators or valuation returns."""
-    frame = validate_price_index(frame, as_of, source)
+    # Keep the distinct missing-date diagnosis when all supplied rows are later.
+    bounded = prices_through(frame, as_of)
+    if isinstance(bounded, pd.DataFrame) and bounded.empty and not frame.empty:
+        raise DataQualityError([quality_issue("MISSING_AS_OF", as_of, source, field="date")])
+    frame = validate_price_index(bounded, as_of, source)
     cutoff = pd.Timestamp(as_of).tz_localize(None).normalize()
     frame = frame.loc[frame.index <= cutoff]
     if frame.empty:
         raise DataQualityError([quality_issue("MISSING_AS_OF", as_of, source, field="date")])
     diagnostics = []
-    import exchange_calendars as xcals
-    try:
-        calendar = xcals.get_calendar(calendar_name, start=frame.index[0] - pd.Timedelta(days=7),
-                                      end=cutoff + pd.Timedelta(days=7))
-        effective = calendar.date_to_session(cutoff, direction="previous").tz_localize(None)
-        sessions = calendar.sessions_in_range(frame.index[0], cutoff).tz_localize(None)
-    except (ValueError, TypeError, OverflowError) as error:
-        raise DataQualityError([quality_issue("UNRESOLVED_CALENDAR", as_of, source,
-            field="date", detail=str(error))]) from error
+    calendar = trading_calendar(calendar_name, frame.index[0], cutoff, source)
+    effective = calendar.date_to_session(cutoff, direction="previous").tz_localize(None)
+    sessions = calendar.sessions_in_range(frame.index[0], cutoff).tz_localize(None)
     if effective not in frame.index:
         raise DataQualityError([quality_issue("MISSING_AS_OF", as_of, source, field="date",
             effective_as_of=str(effective.date()))])
@@ -801,8 +819,8 @@ def calculate_portfolio(
     Ein-Schuss-Berechnung für EIN as_of.
     Liefert: (weights_dict, scores_series)
     """
-    prices  = get_prices(universe, p.as_of, p.period, p.adjusted)
-    prices = validate_price_index(prices, p.as_of, "portfolio_prices")
+    prices = get_prices(universe, p.as_of, p.period, p.adjusted)
+    prices = validate_price_index(prices_through(prices, p.as_of), p.as_of, "portfolio_prices")
     prices = prices.loc[(prices.index <= pd.Timestamp(p.as_of).tz_localize(None)) &
                         (prices.index >= pd.Timestamp(p.as_of).tz_localize(None) -
                          pd.Timedelta(days=_period_to_days(p.period)))]

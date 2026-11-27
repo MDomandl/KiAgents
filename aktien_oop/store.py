@@ -11,6 +11,7 @@ import pandas as pd
 class PositionSnapshot:
     as_of: pd.Timestamp
     positions: pd.DataFrame
+    signal_as_of: pd.Timestamp | None = None
 
 
 class PortfolioStore:
@@ -68,12 +69,17 @@ class PortfolioStore:
             logging.warning("positions.csv hat keine 'as_of'-Spalte â€“ kann nicht 'before(as_of)' selektieren.")
 
         indexed_dates = pd.Series(dtype="datetime64[ns]")
+        signal_dates = {}
+
         if snapshots_path.exists():
             snapshots = pd.read_csv(snapshots_path)
             if "as_of" in snapshots.columns:
-                indexed_dates = pd.to_datetime(
-                    snapshots["as_of"], errors="coerce"
-                ).dropna().dt.normalize()
+                dated = pd.to_datetime(snapshots["as_of"], errors="coerce").dt.normalize()
+                indexed_dates = dated.dropna()
+                if "signal_as_of" in snapshots.columns:
+                    signals = pd.to_datetime(snapshots["signal_as_of"], errors="coerce").dt.normalize()
+                    signal_dates = dict(zip(dated, signals))
+
             elif not snapshots.empty:
                 logging.warning("portfolio_snapshots.csv hat keine 'as_of'-Spalte und wird ignoriert.")
 
@@ -90,7 +96,9 @@ class PortfolioStore:
             snap = df.iloc[0:0].copy()
         if "ticker" in snap.columns:
             snap = snap.sort_values("ticker", kind="mergesort").reset_index(drop=True)
-        return PositionSnapshot(as_of=prev_asof, positions=snap)
+        signal_day = signal_dates.get(prev_asof)
+        return PositionSnapshot(as_of=prev_asof, positions=snap,
+                                signal_as_of=signal_day if pd.notna(signal_day) else None)
 
     def load_positions_before(self, as_of: str | pd.Timestamp) -> pd.DataFrame | None:
         snapshot = self.load_positions_snapshot_before(as_of)
@@ -112,6 +120,7 @@ class PortfolioStore:
         df: pd.DataFrame,
         *,
         snapshot_as_of: str | pd.Timestamp | None = None,
+        signal_as_of: str | pd.Timestamp | None = None,
     ) -> None:
         self._complete_pending_snapshot_write()
         df = df.copy()
@@ -151,21 +160,32 @@ class PortfolioStore:
         combined = combined.sort_values(["as_of", "ticker"], kind="mergesort").reset_index(drop=True)
 
         snapshot_dates = pd.Series(dtype="datetime64[ns]")
+        signal_dates = {}
         if self.snapshots_path.exists():
             snapshots = pd.read_csv(self.snapshots_path)
             if "as_of" in snapshots.columns:
-                snapshot_dates = pd.to_datetime(
-                    snapshots["as_of"], errors="coerce"
-                ).dropna().dt.normalize()
+                dated = pd.to_datetime(snapshots["as_of"], errors="coerce").dt.normalize()
+                snapshot_dates = dated.dropna()
+                if "signal_as_of" in snapshots.columns:
+                    signals = pd.to_datetime(snapshots["signal_as_of"], errors="coerce").dt.normalize()
+                    signal_dates = dict(zip(dated, signals))
             elif not snapshots.empty:
                 logging.warning("portfolio_snapshots.csv hat keine 'as_of'-Spalte und wird ersetzt.")
 
         all_snapshot_dates = sorted(set(snapshot_dates) | replacement_as_of)
+        for day in replacement_as_of:
+            signal_dates.pop(day, None)
+        if signal_as_of is not None:
+            signal_day = pd.Timestamp(signal_as_of).normalize()
+            if pd.isna(signal_day) or len(replacement_as_of) != 1 or signal_day >= min(replacement_as_of):
+                raise ValueError("signal_as_of must precede the single execution snapshot date")
+            signal_dates[min(replacement_as_of)] = signal_day
+
+        snapshot_index = pd.DataFrame({"as_of": all_snapshot_dates})
+        if signal_dates:
+            snapshot_index["signal_as_of"] = snapshot_index["as_of"].map(signal_dates)
         combined.to_csv(self.positions_pending_path, index=False)
-        pd.DataFrame({"as_of": all_snapshot_dates}).to_csv(
-            self.snapshots_staging_path,
-            index=False,
-        )
+        snapshot_index.to_csv(self.snapshots_staging_path, index=False)
         self._replace_file(self.snapshots_staging_path, self.snapshots_pending_path)
         self._replace_file(self.positions_pending_path, self.positions_path)
         self._replace_file(self.snapshots_pending_path, self.snapshots_path)

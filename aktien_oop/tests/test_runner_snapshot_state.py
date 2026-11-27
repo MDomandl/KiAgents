@@ -26,14 +26,16 @@ def test_cadence_skip_reports_latest_known_empty_snapshot_as_flat(
     capsys,
 ):
     store = PortfolioStore(tmp_path)
-    current_as_of = pd.Timestamp.now().normalize()
-    previous_as_of = current_as_of - pd.DateOffset(months=1)
+    signal_as_of = "2025-04-30"
+    current_as_of = "2025-05-01"
+    previous_as_of = "2025-04-01"
     store.save_positions(pd.DataFrame([
         {"as_of": previous_as_of, "ticker": "OLD", "allocation_pct": 100.0},
     ]))
     store.save_positions(
         pd.DataFrame(columns=["as_of", "ticker", "allocation_pct"]),
         snapshot_as_of=current_as_of,
+        signal_as_of=signal_as_of,
     )
 
     runner = Runner.__new__(Runner)
@@ -60,6 +62,7 @@ def test_cadence_skip_reports_latest_known_empty_snapshot_as_flat(
         lambda **kwargs: {
             "period": "1d",
             "as_of": current_as_of,
+            "rebalance": "monthly",
             "score_days": 1,
             "vol_days": 1,
             "use_sector_limits": False,

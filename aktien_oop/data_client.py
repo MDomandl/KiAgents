@@ -11,6 +11,8 @@ from .config import Config, normalize_ticker
 from typing import Any
 from .utils import as_series
 from .market_data_cache import MarketDataRequest, get_default_market_data_cache
+from .rebalance import TRADING_TIMEZONE
+from .core_calc import prices_through
 from .configuration_evidence import observe_runtime
 from .core_calc import DataQualityError, quality_issue, validate_prices, validate_price_index
 
@@ -108,6 +110,7 @@ class DataClient:
         as_of: str | pd.Timestamp | None = None,
         period: str | None = None,
         adjusted: bool = True,
+        exact_close: bool = False,
     ) -> Optional[pd.DataFrame]:
         period = period or getattr(self.cfg, "period", "800d")
         cutoff = pd.Timestamp(as_of).tz_localize(None).normalize() if as_of is not None else None
@@ -126,6 +129,8 @@ class DataClient:
             period=period if cutoff is None else None,
             as_of=cutoff,
             adjusted=adjusted,
+            final_timezone=TRADING_TIMEZONE if cutoff is not None else None,
+            exact_close=exact_close,
         )
         frame = self._market_cache.get_or_load_frame(
             request,
@@ -138,14 +143,15 @@ class DataClient:
         )
         return self._ensure_ohlc(frame, ticker) if frame is not None else None
 
-    def _get_prices_uncached(self, universe, as_of, period, adjusted=True) -> pd.DataFrame:
+    def _get_prices_uncached(self, universe, as_of, period, adjusted=True, *, exact_close=False) -> pd.DataFrame:
         cutoff = pd.Timestamp(as_of).tz_localize(None).normalize() if as_of else None
         lookback_days = self._period_to_days(str(period))
         start = (cutoff - pd.Timedelta(days=lookback_days)) if cutoff is not None else None
 
         series_list = []
         for t in universe:
-            df = self.download_ohlc(t, as_of=cutoff, period=period, adjusted=adjusted)
+            df = self.download_ohlc(t, as_of=cutoff, period=period, adjusted=adjusted,
+                                    exact_close=exact_close)
             if df is None or df.empty:
                 continue
 
@@ -165,7 +171,7 @@ class DataClient:
         mat = pd.concat(series_list, axis=1).sort_index()
         return mat
 
-    def get_prices(self, universe, as_of, period, adjusted=True) -> pd.DataFrame:
+    def get_prices(self, universe, as_of, period, adjusted=True, *, exact_close=False) -> pd.DataFrame:
         cutoff = pd.Timestamp(as_of).tz_localize(None).normalize() if as_of else None
         start_s = None
         end_s = None
@@ -182,10 +188,12 @@ class DataClient:
             period=period if cutoff is None else None,
             as_of=cutoff,
             adjusted=adjusted,
+            final_timezone=TRADING_TIMEZONE if cutoff is not None else None,
+            exact_close=exact_close,
         )
         frame = self._market_cache.get_or_load_frame(
             request,
-            lambda: self._get_prices_uncached(universe, cutoff, period, adjusted),
+            lambda: self._get_prices_uncached(universe, cutoff, period, adjusted, exact_close=exact_close),
         )
         return frame if frame is not None else pd.DataFrame()
 
@@ -216,6 +224,7 @@ class DataClient:
             as_of=as_of_ts,
             adjusted=False,
             benchmark_symbol="^GSPC",
+            final_timezone=TRADING_TIMEZONE,
         )
         px = self._market_cache.get_or_load_frame(
             request,
@@ -223,8 +232,9 @@ class DataClient:
         )
         if px is None or getattr(px, "empty", True):
             raise DataQualityError([quality_issue("EMPTY_REGIME", as_of, "yfinance:^GSPC")])
-        if pd.to_datetime(px.index).max().tz_localize(None) > as_of_ts:
-            raise DataQualityError([quality_issue("FUTURE_REGIME_DATA", as_of, "yfinance:^GSPC", field="date")])
+        px = prices_through(px, as_of_ts)
+        if px.empty:
+            raise DataQualityError([quality_issue("MISSING_AS_OF", as_of, "yfinance:^GSPC", field="date")])
 
         # ---- Close als 1D-Series extrahieren (robust) ----
         close = None
@@ -312,5 +322,5 @@ class DataClient:
         return {"ok": False, "reason": "sp500_below_200dma", "action": action_below, "below_action": action_below,
                 "diagnostics": getattr(self, "regime_diagnostics", [])}
 
-    def load_prices(self, universe, as_of, period, adjusted=True):
-        return self.get_prices(universe, as_of, period, adjusted)
+    def load_prices(self, universe, as_of, period, adjusted=True, *, exact_close=False):
+        return self.get_prices(universe, as_of, period, adjusted, exact_close=exact_close)

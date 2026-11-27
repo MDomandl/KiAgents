@@ -57,6 +57,8 @@ def _rules(kind):
     )
     rules = {name: [f"cli.{name}", name] for name in names}
     if kind == "BT":
+        for name in ("frequency", "rebalance_every_n"):
+            rules[name].insert(1, f"rebalance.{name}")
         for name in "use_sector_limits max_per_sector gap_filter friction_eps weight_round_step max_active_names min_position_weight include_cash".split():
             rules[name] = [f"cli.{name}", f"limits.{name}", name]
         for name in ("score_days", "vol_days"):
@@ -98,11 +100,13 @@ def _rules(kind):
             rules[name] = [f"regime.{name}", name]
         rules["require_above_sma"].insert(1, "regime.regime_use_filter")
         rules["as_of"] = ["cli.as_of", "core.as_of", "as_of"]
+        rules["execution_as_of"] = ["cli.execution_as_of", "core.execution_as_of", "execution_as_of"]
         rules["rebalance_frequency"] = [
             "cli.rebalance_frequency",
             "rebalance.frequency",
             "core.rebalance_frequency",
             "rebalance_frequency",
+            "frequency",
             "rebalance",
         ]
         rules["tickers_file"] = [

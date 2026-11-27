@@ -21,7 +21,13 @@ from pathlib import Path
 from typing import Optional, List, Dict, Tuple, Any
 from aktien_oop.core_calc import CalcParams, calculate_portfolio, _rank_desc_stable
 from .core_calc import (DataQualityError, quality_issue, validate_price_index, validate_prices,
-                        require_confirmed_regime, write_quality_failure, sector_mapping, session_prices)
+                        require_confirmed_regime, write_quality_failure, sector_mapping, trading_calendar,
+                        prices_through)
+from .rebalance import (
+    TRADING_TIMEZONE, TRADING_VENUE, latest_complete_session, observation_day,
+    observation_time, rebalance_time, scheduled_signal_days, validate_execution_prices,
+    validate_trading_symbols, write_pending_timing,
+)
 from aktien_oop.data_client import DataClient
 from .config import Config
 
@@ -240,7 +246,7 @@ def _resolve_universe_paths(cfg):
         m = _cfg_get(cfg, "aktien_oop.meta_file") or _cfg_get(cfg, "meta_file") or _cfg_get(cfg, "sector_meta")
     return t, m
 
-def _download_close_uncached(tickers, start, end, verbose=False) -> pd.DataFrame:
+def _download_close_uncached(tickers, start, end, verbose=False, *, adjusted=True) -> pd.DataFrame:
     import time
     cols = {}
     failed = []
@@ -255,7 +261,7 @@ def _download_close_uncached(tickers, start, end, verbose=False) -> pd.DataFrame
             try:
                 df = yf.download(
                     t, start=start, end=end,
-                    auto_adjust=True, progress=False,
+                    auto_adjust=adjusted, progress=False,
                     timeout=30
                 )
                 if df is not None and not df.empty and "Close" in df.columns:
@@ -309,43 +315,19 @@ def download_close(
         adjusted=adjusted,
         benchmark_symbol=benchmark_symbol,
         allow_missing_tickers=True,
+        final_timezone=("Europe/Berlin" if benchmark_symbol == "SXR8.DE" else TRADING_TIMEZONE),
     )
     frame = get_default_market_data_cache().get_or_load_frame(
         request,
-        lambda: _download_close_uncached(tickers, start, end, verbose=verbose),
+        lambda: _download_close_uncached(tickers, start, end, verbose=verbose, adjusted=adjusted),
     )
     return frame if frame is not None else pd.DataFrame()
 
 def rebal_dates(px: pd.DataFrame, start: str, end: str, freq: str) -> List[pd.Timestamp]:
-    """
-    Liefert Rebalancing-Daten (Indexpunkte, die es in px wirklich gibt).
-    freq: 'monthly' => Monatsultimo ('ME'), 'weekly' => Freitage ('W-FRI')
-    """
-    s = pd.Timestamp(start)
-    e = pd.Timestamp(end)
-
-    if freq == "monthly":
-        raw = pd.date_range(s, e, freq="ME")      # Month End – statt 'M'
-    elif freq == "weekly":
-        raw = pd.date_range(s, e, freq="W-FRI")   # Wochentakt: Freitag
-    else:
-        raise ValueError(f"Unsupported freq={freq}")
-
-    # auf echte Handelstage in px mappen
-    px_idx = pd.DatetimeIndex(px.index).tz_localize(None)
-    out = []
-    for d in raw:
-        # Nächster <= d liegender Handelstag
-        ix = px_idx.searchsorted(d, side="right") - 1
-        if ix >= 0:
-            out.append(px_idx[ix])
-    # Deduplikate + Sort
-    out = sorted(pd.Index(out).unique())
-    # Letztes Datum sicherstellen (falls nicht ohnehin abgedeckt)
-    if len(out) == 0 or out[-1] < px_idx[-1]:
-        out.append(px_idx[-1])
-    return [pd.Timestamp(x) for x in out]
-
+    """Calendar signal dates. Missing observations cannot move an interval's signal."""
+    start, end = pd.Timestamp(start), pd.Timestamp(end)
+    calendar = trading_calendar(TRADING_VENUE, start, end, "rebalance")
+    return scheduled_signal_days(calendar, start, end, freq)
 
 
 def compute_features(px: pd.DataFrame) -> Dict[str, pd.DataFrame]:
@@ -501,28 +483,36 @@ def _apply_exposures(series: pd.Series,
     if series.empty:
         return series
     exp = pd.Series(1.0, index=series.index)
+    if not (regime_on or vt_on):
+        return series
+    if bm_s is None or bm_sma is None:
+        raise DataQualityError([quality_issue("MISSING_LEGACY_EXPOSURE", exp.index[-1], "exposure_benchmark")])
+
+    start, end = exp.index[0], exp.index[-1]
+    venue = bm_s.attrs.get("calendar", TRADING_VENUE)
+    valuation = trading_calendar(TRADING_VENUE, start, end, "backtest_valuation")
+    reference = trading_calendar(venue, start, end, "exposure_benchmark")
+    # A close-to-close return starts at the preceding portfolio valuation close.
+    cutoffs = [valuation.session_close(valuation.previous_session(day)) for day in exp.index]
+    sessions = [latest_complete_session(reference, cutoff) for cutoff in cutoffs]
+    close = bm_s.reindex(sessions).set_axis(exp.index)
+    sma = bm_sma.reindex(sessions).set_axis(exp.index)
+    history = bm_s.attrs.get("required_history")
+    if history:
+        for session in dict.fromkeys(sessions):
+            validate_prices(bm_s.to_frame("benchmark"), ["benchmark"], session, int(history),
+                            "exposure_benchmark", held={"benchmark"}, calendar_name=venue)
+
     if regime_on:
-        if bm_s is None or bm_sma is None:
-            raise DataQualityError([quality_issue("MISSING_LEGACY_EXPOSURE", exp.index[-1], "exposure_benchmark")])
-        history = bm_s.attrs.get("required_history")
-        close, sma = bm_s.reindex(exp.index), bm_sma.reindex(exp.index)
-        if history:
-            # Validate the raw history used by each actually applied signal;
-            # never drop an invalid historical observation to repair its SMA.
-            for day in exp.index:
-                checked, _ = validate_prices(bm_s.to_frame("benchmark"), ["benchmark"], day,
-                    int(history), "exposure_benchmark", held={"benchmark"},
-                    calendar_name=bm_s.attrs["calendar"])
-                effective = checked.index[-1]
-                close.loc[day], sma.loc[day] = checked.iloc[-1, 0], bm_sma.loc[effective]
         if not (np.isfinite(close).all() and np.isfinite(sma).all() and (close > 0).all() and (sma > 0).all()):
-            raise DataQualityError([quality_issue("UNKNOWN_LEGACY_EXPOSURE", exp.index[-1], "exposure_benchmark", field="Close/SMA")])
+            raise DataQualityError([quality_issue("UNKNOWN_LEGACY_EXPOSURE", end, "exposure_benchmark", field="Close/SMA")])
         sig = close >= sma
-        exp = exp * (sig.astype(float) * (1.0 - float(regime_low)) + float(regime_low))
+        exp = sig.astype(float) * (1.0 - float(regime_low)) + float(regime_low)
     if vt_on:
-        if vt_exp is None or not np.isfinite(vt_exp.reindex(exp.index)).all():
-            raise DataQualityError([quality_issue("UNKNOWN_VOL_TARGET", exp.index[-1], "exposure_benchmark", field="volatility")])
-        exp = exp * vt_exp.reindex(exp.index)
+        vt = vt_exp.reindex(sessions).set_axis(exp.index) if vt_exp is not None else None
+        if vt is None or not np.isfinite(vt).all():
+            raise DataQualityError([quality_issue("UNKNOWN_VOL_TARGET", end, "exposure_benchmark", field="volatility")])
+        exp = exp * vt
     return series * exp
 
 def apply_exposures_and_cash(
@@ -584,8 +574,10 @@ class Backtester:
             print(msg)
 
     def run(self):
-        observe_runtime(self.cfg, "BT", core_invoked=False, decision=None,
-                        data_quality_status="pending", data_quality=[])
+        observe_runtime(self.cfg, "BT", core_invoked=False, core_params_constructed=False,
+                        decision=None, decision_confirmed=False, data_quality_status="pending", data_quality=[],
+                        execution_status=None, signal_as_of=None, decision_time=None,
+                        execution_date=None, execution_time=None)
         try:
             return self._run_validated()
         except DataQualityError as error:
@@ -676,6 +668,7 @@ class Backtester:
         )
 
         tickers = load_tickers(self.cfg.tickers_file)
+        validate_trading_symbols(tickers, self.cfg.end)
         if self.cfg.verbose:
             print(f"{len(tickers)} Ticker aus Datei '{self.cfg.tickers_file}' geladen. "
                   f"Beispiele: {', '.join(tickers[:10])}")
@@ -687,22 +680,31 @@ class Backtester:
         if self.cfg.weight_round_step:
             assert 0.0 <= self.cfg.weight_round_step <= 0.05, "round step looks large; did you mean e.g. 0.01?"
 
-        # 1) Daten laden
-        px = download_close(tickers, self.cfg.start, self.cfg.end, verbose=self.cfg.verbose)
-        px = validate_price_index(px, self.cfg.end, "backtest_prices")
-        # Spalten normalisieren (MultiIndex → Ticker), dann str
-        px = _normalize_price_columns(px)
-        # Spaltennamen als str (verhindert seltsame Joins)
-        px.columns = px.columns.astype(str)
-        px, _, price_diagnostics = session_prices(px, self.cfg.end, "backtest_prices")
-        observe_runtime(self.cfg, "BT", price_data_quality=price_diagnostics)
-
-        if px.empty:
-            print("Keine Preisdaten geladen.")
+        if self.cfg.rebalance_every_n != 1:
+            raise DataQualityError([quality_issue("UNSUPPORTED_REBALANCE_STRIDE", self.cfg.end,
+                "configuration", field="rebalance_every_n", configured=self.cfg.rebalance_every_n)])
+        horizon = observation_time(self.cfg.end, pd.Timestamp.now(tz="UTC"))
+        start_day = pd.Timestamp(self.cfg.start).normalize()
+        if start_day > observation_day(horizon):
             return
-        numeric_columns = [c for c in px.columns if pd.api.types.is_numeric_dtype(px[c].dtype)
-                           and not pd.api.types.is_bool_dtype(px[c].dtype)]
-        feats = compute_features(px[numeric_columns])
+        calendar = trading_calendar(TRADING_VENUE, start_day, observation_day(horizon), "rebalance")
+        end_day = latest_complete_session(calendar, horizon)
+        if end_day < start_day:
+            return
+        end_exclusive = (end_day + pd.Timedelta(days=1)).date().isoformat()
+        sessions = calendar.sessions_in_range(start_day, end_day).tz_localize(None)
+
+        px = download_close(tickers, self.cfg.start, end_exclusive, verbose=self.cfg.verbose, adjusted=adjusted)
+        px = _normalize_price_columns(validate_price_index(prices_through(px, end_day), end_day, "backtest_prices"))
+        px.columns = px.columns.astype(str)
+        in_window = px.loc[start_day:end_day]
+        non_sessions = in_window.index.difference(sessions)
+        price_diagnostics = [quality_issue("NON_SESSION_OBSERVATION", end_day, "backtest_prices",
+            field="date", severity="warning", dates=[str(day.date()) for day in non_sessions])] if len(non_sessions) else []
+        observe_runtime(self.cfg, "BT", price_data_quality=price_diagnostics)
+        px = in_window.loc[in_window.index.isin(sessions)]
+        if px.empty:
+            raise DataQualityError([quality_issue("EMPTY_PRICES", end_day, "backtest_prices")])
 
         # --- Regime-Filter vorbereiten (optional) ---
         regime_on = bool(getattr(self.cfg, "require_above_sma", False))
@@ -714,38 +716,34 @@ class Backtester:
             if exposure_calendar is None:
                 raise DataQualityError([quality_issue("UNSUPPORTED_EXPOSURE_CALENDAR", self.cfg.end,
                     bm_tk, field="calendar")])
-            bm_px = download_close([bm_tk], self.cfg.start, self.cfg.end, verbose=False, data_kind="benchmark", benchmark_symbol=bm_tk)
+            exposure_start = (start_day - pd.Timedelta(days=max(800, 2 * int(self.cfg.regime_sma_days),
+                                                               2 * int(self.cfg.vol_lookback_days)))).date().isoformat()
+            bm_px = download_close([bm_tk], exposure_start, end_exclusive, verbose=False,
+                                   data_kind="benchmark", benchmark_symbol=bm_tk)
             bm_px = _normalize_price_columns(bm_px)
             if not bm_px.empty:
-                bm_px = validate_price_index(bm_px, self.cfg.end, "exposure_benchmark")
-                bm_px, bm_diagnostics = validate_prices(bm_px, [bm_px.columns[0]],
-                    self.cfg.end, 1, "exposure_benchmark", held={bm_px.columns[0]}, calendar_name=exposure_calendar)
-                observe_runtime(self.cfg, "BT", exposure_data_quality=bm_diagnostics)
-                s = bm_px.iloc[:, 0].copy()
-                s.index = pd.to_datetime(s.index).tz_localize(None)
-                s = s[~s.index.duplicated()].sort_index()
+                bm_px = validate_price_index(prices_through(bm_px, end_day), end_day, "exposure_benchmark")
+                benchmark_calendar = trading_calendar(exposure_calendar, bm_px.index[0], end_day, "exposure_benchmark")
+                s = bm_px.loc[bm_px.index.isin(benchmark_calendar.sessions), bm_px.columns[0]].copy()
                 # Zeitbasiertes Rolling: letzte N Kalendertage
                 N = int(self.cfg.regime_sma_days)
                 sma = s.rolling(window=N).mean()
-                s.attrs["required_history"] = N
+                s.attrs["required_history"] = max(N, self.cfg.vol_lookback_days + 1) if self.cfg.vol_target_ann else N
                 s.attrs["calendar"] = exposure_calendar
                 bm_s, bm_sma = s, sma
-            else:
-                raise DataQualityError([quality_issue("MISSING_LEGACY_EXPOSURE", self.cfg.end, "exposure_benchmark")])
 
         vt_on = bool(getattr(self.cfg, "vol_target_ann", None))
         vt_exp = None
         if vt_on and bm_s is not None:
-            bm_ret = bm_s.pct_change().replace([np.inf, -np.inf], np.nan)
+            bm_ret = bm_s.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
             roll = bm_ret.rolling(self.cfg.vol_lookback_days).std()
             target_daily = float(self.cfg.vol_target_ann) / np.sqrt(TRADING_DAYS)
             vt_exp = (target_daily / roll).clip(upper=1.0)  # nur runterregeln, nie hebeln
 
         # 2) Rebalance-Termine
-        first_valid = px.index.min() + pd.Timedelta(days=self.cfg.min_history_days)
-        rdates = [d for d in rebal_dates(px, self.cfg.start, self.cfg.end, self.cfg.frequency) if d >= first_valid]
+        rdates = rebal_dates(px, start_day, end_day, self.cfg.frequency)
         if not rdates:
-            print("Keine Rebalance-Termine nach Mindesthistorie.")
+            print("Keine abgeschlossenen Rebalance-Stichtage im Zeitfenster.")
             return
 
         out_prefix = Path(self.cfg.save_dir) / f"bt_{self.cfg.frequency}_{self.cfg.top_k}x{self.cfg.buffer_k}"
@@ -795,179 +793,60 @@ class Backtester:
 
         # 2.3) Preload-Fenster bestimmen
         asof0 = pd.Timestamp(rdates[0])
-        asofN = pd.Timestamp(rdates[-1])
         _days = max(800, _period_to_days(getattr(self.cfg, "period", "800D")))
         bt_start = (asof0 - pd.Timedelta(days=_days)).normalize()
-        bt_end = asofN
 
         # 2.4) Preise EINMAL laden & normalisieren (breit: Spalten = Ticker)
         prices_all = download_close(
             universe_all,
             start=bt_start.date().isoformat(),
-            end=(bt_end + pd.Timedelta(days=1)).date().isoformat(),  # <- +1 Tag
-            verbose=False
+            end=end_exclusive,
+            verbose=False, adjusted=adjusted
         )
         prices_all = _normalize_price_columns(prices_all)
-        prices_all = validate_price_index(prices_all, self.cfg.end, "backtest_preload")
+        prices_all = validate_price_index(prices_through(prices_all, end_day), end_day, "backtest_preload")
 
-        # 2.5) Returns & SMAs EINMAL berechnen
-        numeric_preload = prices_all.select_dtypes(include="number")
-        rets_all = numeric_preload.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
-        sma200_all = numeric_preload.rolling(200, min_periods=1).mean()
-        sma100_all = numeric_preload.rolling(100, min_periods=1).mean()
-
-        # 2.6) valid_cols_preload ableiten (genug Historie + nicht nur NaN)
-        # Eligibility belongs to the common Core at each as-of, with diagnostics.
-        valid_cols_preload = list(prices_all.columns)
-
-        # 2.7) Alles auf valid_cols_preload „trimmen“ (Konsistenz)
-        prices_all = prices_all[valid_cols_preload]
-        rets_all = rets_all.reindex(columns=valid_cols_preload)
-        sma200_all = sma200_all.reindex(columns=valid_cols_preload)
-        sma100_all = sma100_all.reindex(columns=valid_cols_preload)
-        secmap = {t: secmap_pre.get(t, "UNKNOWN") for t in valid_cols_preload}  # <- ab hier 'secmap' verfügbar
+        secmap = {t: secmap_pre.get(t, "UNKNOWN") for t in universe_all}
         observe_runtime(self.cfg, "BT", universe_tickers=sorted(self.tickers),
                         universe_file=str(self.universe_file),
                         sector_meta=self.cfg.sector_meta, sector_mapping=secmap,
-                        preload_tickers=sorted(valid_cols_preload),
-                        price_download_adjusted=True)
-        # === /PREPARE ===
+                        preload_tickers=sorted(prices_all.columns), price_download_adjusted=adjusted)
 
-        # 3) Backtest-Schleife
-        for i, d in enumerate(rdates):
-            # Nächsten Stichtag gleich bestimmen
-            d_next = rdates[i + 1] if i + 1 < len(rdates) else pd.Timestamp(self.cfg.end)
+        valuation_day = rdates[0]
+        equity_rows.append({"date": valuation_day, "equity": equity_val})
 
-            def validate_interval(weights):
-                held = [t for t, w in weights.items() if t != "CASH" and float(w) > 0]
-                if held:
-                    interval = px.loc[d:d_next]
-                    validate_prices(interval, held, d_next, len(interval), "backtest_valuation", held=held)
-                    returns = feats["rets"].loc[(feats["rets"].index > d) &
-                                               (feats["rets"].index <= d_next), held]
-                    if not np.isfinite(returns.to_numpy(dtype=float)).all():
-                        raise DataQualityError([quality_issue("NONFINITE_VALUATION_RETURN", d_next,
-                            "backtest_valuation", field="return")])
+        def mark_through(last_day):
+            nonlocal valuation_day, equity_val
+            if last_day <= valuation_day:
+                return
+            days = sessions[(sessions >= valuation_day) & (sessions <= last_day)]
+            held = [ticker for ticker, weight in cur_weights.items() if ticker != "CASH" and weight > 0]
+            if held:
+                interval = px.reindex(days)
+                checked, _ = validate_prices(interval, held, last_day, len(days),
+                                             "backtest_valuation", held=held)
+                returns = checked.pct_change(fill_method=None).iloc[1:]
+                if not np.isfinite(returns.to_numpy(dtype=float)).all():
+                    raise DataQualityError([quality_issue("NONFINITE_VALUATION_RETURN", last_day,
+                        "backtest_valuation", field="return")])
+                base_returns = returns.dot(cur_weights.reindex(held))
+            else:
+                base_returns = pd.Series(0.0, index=days[1:])
+            portfolio_returns = apply_exposures_and_cash(
+                base_returns, regime_on and bool(held), bm_s, bm_sma, self.cfg.regime_exposure_low,
+                vt_on and bool(held), vt_exp, float(cur_weights.get("CASH", 0.0)), self.cfg.cash_yield_annual,
+            )
+            for date, value in portfolio_returns.items():
+                equity_val *= 1.0 + float(value)
+                equity_rows.append({"date": date, "equity": equity_val})
+            valuation_day = last_day
 
-            # Nur jeden n-ten Termin handeln?
-            n = int(getattr(self.cfg, "rebalance_every_n", 1) or 1)
-            if n > 1 and (i % n) != 0:
-                validate_interval(cur_weights.to_dict())
-                observe_runtime(self.cfg, "BT", as_of=d.strftime("%Y-%m-%d"),
-                                core_invoked=False, core_params_constructed=False,
-                                decision=None, cadence_skipped=True)
-                # KEIN Reweighting: Kosten = 0, mit aktuellen Gewichten weiterlaufen
-                trade_cost = 0.0
-                equity_rows.append({"date": pd.Timestamp(d), "equity": equity_val})
-                if cur_holdings:
-                    ret_mask = (feats["rets"].index > d) & (feats["rets"].index <= d_next)
-                    # Nur Aktien-Renditen ziehen – CASH gibt es nicht in feats["rets"]
-                    stock_holdings = [t for t in cur_holdings if t != "CASH"]
-                    if stock_holdings:
-                        rets_sub = feats["rets"].loc[ret_mask, stock_holdings].replace([np.inf, -np.inf],
-                                                                                       np.nan).fillna(0.0)
-                    else:
-                        rets_sub = pd.DataFrame(index=feats["rets"].index[ret_mask])
-
-                    w_stocks = cur_weights.reindex(stock_holdings).fillna(0.0) if stock_holdings else pd.Series(
-                        dtype=float)
-
-                    # Basis-Return der Aktien
-                    base_port_rets = rets_sub.dot(w_stocks) if not rets_sub.empty else pd.Series(0.0,
-                                                                                                 index=rets_sub.index)
-
-                    cash_w = float(cur_weights.get("CASH", 0.0))
-                    port_rets = apply_exposures_and_cash(
-                        base_port_rets,
-                        regime_on, bm_s, bm_sma, self.cfg.regime_exposure_low,
-                        vt_on, vt_exp,
-                        cash_w, self.cfg.cash_yield_annual
-                    )
-
-                    for idx, r in port_rets.items():
-                        equity_val *= (1.0 + float(r))
-                        equity_rows.append({"date": pd.Timestamp(idx), "equity": equity_val})
-
-                # Logs schreiben
-                if cur_holdings:
-                    tmp = pd.DataFrame({"ticker": cur_holdings})
-                    tmp["allocation_pct"] = (cur_weights.reindex(cur_holdings).values * 100.0).round(2)
-                    if secmap:
-                        tmp["sector"] = tmp["ticker"].map(secmap).fillna("UNKNOWN")
-                    tmp.insert(0, "as_of", d.strftime("%Y-%m-%d"))
-                    positions_log.append(tmp)
-
-                if self.cfg.verbose:
-                    print(f"{d.date()} [SKIP n={n}] turnover=0.000 cost=0.0000 eq={equity_val:.4f}")
-
-                if getattr(self.cfg, "dump_decision_bundles", False):
-                    _asof_ts = pd.Timestamp(d)
-
-                    def _series_to_dict(_s):
-                        try:
-                            return {str(k): float(v) for k, v in _s.astype(float).items()}
-                        except Exception:
-                            try:
-                                return {str(k): float(v) for k, v in _s.items()}
-                            except Exception:
-                                return {}
-
-                    _ddir = Path(getattr(self.cfg, "decisions_dir", "aktien_oop/decisions"))
-                    _ddir.mkdir(parents=True, exist_ok=True)
-                    _prefix = str(getattr(self.cfg, "decision_prefix", "BT"))
-                    _rid = getattr(self, "_run_id", None)
-                    _rid_str = _sanitize_for_fs(str(_rid)) if _rid else ""
-
-                    # bei Skip: keine Änderungen → eff_new = aktuelle Gewichte
-                    eff_new = cur_weights.copy()
-                    # --- LOCKSTEP: BT-Parameter/Universe-Check (Skip-Zweig) ---
-                    _cfg = self.cfg
-                    _univ = list(self.tickers)  # Backtester lädt sie in __init__
-                    _univ_sha = universe_hash(_univ)
-                    _asof_dbg = _asof_ts.strftime("%Y-%m-%d")
-
-                    print(
-                        f"[LOCKSTEP][BT ] as_of={_asof_dbg} "
-                        f"top_k={getattr(_cfg, 'top_k', None)} buffer_k={getattr(_cfg, 'buffer_k', None)} "
-                        f"use_sector_limits={bool(getattr(_cfg, 'use_sector_limits', True))} "
-                        f"max_per_sector={getattr(_cfg, 'max_per_sector', None)} "
-                        f"score_days={int(score_days)} vol_days={int(vol_days)} adjusted={bool(adjusted)} "
-                        f"universe_name={self.universe_name} universe_file={self.universe_file} "
-                        f"universe_len={len(_univ)} universe_hash={_univ_sha}"
-                    )
-
-                    # --- /LOCKSTEP ---
-
-                    print(f"[DBG][BT] write bundle as_of={_asof_ts:%Y-%m-%d} dir={_ddir} prefix={_prefix}")
-                    _bt_write_decision_bundle(
-                        prefix=_prefix,
-                        decisions_dir=str(_ddir),
-                        as_of_str=_asof_ts.strftime("%Y-%m-%d"),
-                        weights=_series_to_dict(eff_new),
-                        run_id=_rid_str or None,
-                        top_k=int(self.cfg.top_k),
-                        buffer_k=int(self.cfg.buffer_k),
-                        max_per_sector=getattr(self.cfg, "max_per_sector", None),
-                        max_active_names=int(getattr(self.cfg, "max_active_names", 0) or 0),
-                        include_cash=bool(getattr(self.cfg, "include_cash", False)),
-                        configuration_evidence=evidence_snapshot(self.cfg),
-                        params={
-                            "friction_eps": float(getattr(self.cfg, "friction_eps", 0.0) or 0.0),
-                            "friction_eps_pct": float(getattr(self.cfg, "friction_eps_pct", 0.0) or 0.0),
-                            "max_turnover_cap": float(getattr(self.cfg, "max_turnover_cap", 1.0)),
-                            "weight_round_step": float(getattr(self.cfg, "weight_round_step", 0.0) or 0.0),
-                        },
-                        old_weights=_series_to_dict(cur_weights),  # vor Skip == aktuell
-                        new_weights=_series_to_dict(eff_new),  # nach Skip == unverändert
-                        turnover_raw=0.0,
-                        turnover_eff=0.0,
-                        holdings=list(eff_new.sort_values(ascending=False).index),
-                        universe_name=self.universe_name,
-                        universe_file=self.universe_file,
-                        universe_len=len(_univ),
-                        universe_hash=_univ_sha,
-                    )
-                continue
+        for d in rdates:
+            event = rebalance_time(calendar, d)
+            ready = event.execution_date <= end_day
+            timing = event.evidence("awaiting_validation" if ready else "pending")
+            observe_runtime(self.cfg, "BT", **timing, execution_observed_through=horizon.isoformat(),
+                            decision_confirmed=False)
 
             # Universum mit genügend Historie
             valid_cols_asof = list(universe_all)
@@ -997,20 +876,9 @@ class Backtester:
                 Vom Core aufgerufen als get_prices(universe, p.as_of, p.period, p.adjusted)
                 → as_of: Enddatum (YYYY-MM-DD), period: Lookback z.B. '800d'
                 """
-                _idx = prices_all.index
-                _asof = pd.Timestamp(as_of)
-                _days = _period_to_days(period)  # '800d' → 800
-                _start = _asof - pd.Timedelta(days=_days)
-
-                # auf vorhandene Indizes klemmen
-                _start = _idx[_idx.get_indexer([_start], method="backfill")[0]]
-                _end = _idx[_idx.get_indexer([_asof], method="pad")[0]]
-
-                frame = prices_all.loc[_start:_end].reindex(columns=list(tickers)).copy()
-                return frame
-
-            def _to_ts(x):
-                return pd.Timestamp(x).normalize() if x is not None else None
+                end = pd.Timestamp(as_of)
+                start = end - pd.Timedelta(days=_period_to_days(period))
+                return prices_all.loc[start:end].reindex(columns=list(tickers)).infer_objects()
 
             def _get_sectors_bt(tickers):
                 return {t: secmap.get(t, "UNKNOWN") for t in tickers}
@@ -1098,7 +966,6 @@ class Backtester:
                     prev_weights=_old_weights_snapshot,
                 )
 
-            validate_interval(new_w_dict)
             observe_runtime(self.cfg, "BT", data_quality_status="valid",
                             data_quality=[] if scores_ser is None else scores_ser.attrs.get("data_quality", []))
 
@@ -1115,6 +982,15 @@ class Backtester:
                 self._dbg(f"[BT/DBG] new_w_dict={dict(sorted(new_w_dict.items(), key=lambda x: -x[1])[:15])}")
             # <<< DEBUG-DUMP ENDE
 
+            if not ready:
+                write_pending_timing(self.cfg.save_dir, "BT", event, new_w_dict, regime=decision)
+                continue
+
+            validate_execution_prices(px, event, _old_weights_snapshot, new_w_dict)
+            mark_through(event.execution_date)
+            timing = event.evidence("validated_model_close")
+            observe_runtime(self.cfg, "BT", **timing, decision_confirmed=True)
+
             # 5) Turnover/Cost EINMAL (alt vs. neu) — vor cur_weights-Update!
             raw_turnover = _calc_turnover(_old_weights_snapshot, new_w_dict)
 
@@ -1129,15 +1005,6 @@ class Backtester:
             cur_weights = pd.Series(new_w_dict, dtype=float)
             cur_weights = cur_weights.sort_index()
             cur_holdings = list(cur_weights.index)
-
-            # Renditefenster d -> d_next für aktuell gewählte Aktien
-            ret_mask = (feats["rets"].index > d) & (feats["rets"].index <= d_next)
-            stock_holdings = [t for t in cur_holdings if t != "CASH"]
-
-            if stock_holdings:
-                rets_sub = feats["rets"].loc[ret_mask, stock_holdings].replace([np.inf, -np.inf], np.nan).fillna(0.0)
-            else:
-                rets_sub = pd.DataFrame(index=feats["rets"].index[ret_mask])
 
             # 7) Rankings/Scores/Vol fürs Bundle
             try:
@@ -1171,18 +1038,19 @@ class Backtester:
 
             # Kosten einmalig am Rebalance-Tag buchen
             equity_val *= (1.0 - trade_cost)
-            equity_rows.append({"date": pd.Timestamp(d), "equity": equity_val})
+            equity_rows[-1]["equity"] = equity_val
 
             # --- Trades-Log (nur Rebalance-Tag) ---
             _old_ws = _old_weights_snapshot
             _new_ws = new_w_dict
             old_set = {t for t, w in _old_ws.items() if t != "CASH" and float(w) > 0.0}
             new_set = {t for t, w in _new_ws.items() if t != "CASH" and float(w) > 0.0}
-            date_str = pd.Timestamp(d).strftime("%Y-%m-%d")
+            date_str = timing["execution_date"]
             turn_for_log = float(locals().get("turnover_eff", locals().get("turnover", 0.0)))
 
             trades_log.append({
                 "date": date_str,
+                **timing,
                 "turnover": turn_for_log,
                 "trade_cost": float(trade_cost),
                 "enter": ",".join(sorted(new_set - old_set)),
@@ -1192,27 +1060,6 @@ class Backtester:
             if getattr(self.cfg, "verbose", False):
                 print(f"{date_str} [REBAL] turnover={turn_for_log:.3%} cost={float(trade_cost):.4f} "
                       f"enter=[{','.join(sorted(new_set - old_set))}] exit=[{','.join(sorted(old_set - new_set))}]")
-
-            # saubere, label-sichere Gewichtung
-            w_stocks = (cur_weights.reindex(stock_holdings).fillna(0.0) if stock_holdings
-                        else pd.Series(dtype=float))
-            rets_sub = rets_sub.replace([np.inf, -np.inf], np.nan).fillna(0.0)
-
-            # Basis-Return der Aktien
-            base_port_rets = (rets_sub.dot(w_stocks) if not rets_sub.empty
-                              else pd.Series(0.0, index=rets_sub.index))
-
-            cash_w = float(cur_weights.get("CASH", 0.0))
-            port_rets = apply_exposures_and_cash(
-                base_port_rets,
-                regime_on, bm_s, bm_sma, self.cfg.regime_exposure_low,
-                vt_on, vt_exp,
-                cash_w, self.cfg.cash_yield_annual
-            )
-
-            for idx, r in port_rets.items():
-                    equity_val *= (1.0 + float(r))
-                    equity_rows.append({"date": pd.Timestamp(idx), "equity": equity_val})
 
             # Quelle: new_w_dict (Gewichte), scores_dict, ranks_dict
             pos_rows = []
@@ -1226,7 +1073,8 @@ class Backtester:
 
             tmp = pd.DataFrame(pos_rows, columns=["ticker", "weight", "score", "rank"])
             # as_of-Spalte vorn einfügen
-            tmp.insert(0, "as_of", pd.Timestamp(d).strftime("%Y-%m-%d"))
+            tmp.insert(0, "as_of", _asof_str)
+            tmp.insert(1, "execution_date", timing["execution_date"])
 
             # Sektoren zuordnen (falls secmap existiert)
             if secmap:
@@ -1336,7 +1184,7 @@ class Backtester:
                     scores=(scores_dict if isinstance(scores_dict, dict) and scores_dict else None),
                     vol=(vol_dict if isinstance(vol_dict, dict) and vol_dict else None),
                     run_id=_rid_str or None,
-                    # alles darunter sind deine bisherigen Zusatzfelder aus "bundle":
+                    **timing,
                     top_k=int(self.cfg.top_k),
                     buffer_k=int(self.cfg.buffer_k),
                     max_per_sector=getattr(self.cfg, "max_per_sector", None),
@@ -1359,6 +1207,8 @@ class Backtester:
                     universe_len=len(_univ),
                     universe_hash=_univ_sha,
                 )
+
+        mark_through(end_day)
 
         # === POST-LOOP: Equity/Benchmark/Summary/META (einmalig) ===
         # Equity-Kurve robust bauen (aus equity_rows)
@@ -1389,9 +1239,14 @@ class Backtester:
 
         # CSVs (ggf. erneut/erstmalig) schreiben – einheitlich inkl. run_id
         _to_csv_with_runid(eq_path,  eq_df.set_index("date"), index=True,  run_id=getattr(self, "_run_id", None))
-        _to_csv_with_runid(pos_path, pd.concat(positions_log, ignore_index=True) if positions_log else pd.DataFrame(),
+        position_columns = ["as_of", "execution_date", "ticker", "weight", "score", "rank", "sector"]
+        positions = pd.concat(positions_log, ignore_index=True) if positions_log else pd.DataFrame(columns=position_columns)
+        trade_columns = ["date", "signal_as_of", "decision_time", "execution_date", "execution_time",
+                         "execution_status", "price_history_provenance", "binding_eligible",
+                         "turnover", "trade_cost", "enter", "exit"]
+        _to_csv_with_runid(pos_path, positions, index=False, run_id=getattr(self, "_run_id", None))
+        _to_csv_with_runid(trd_path, pd.DataFrame(trades_log, columns=trade_columns),
                            index=False, run_id=getattr(self, "_run_id", None))
-        _to_csv_with_runid(trd_path, pd.DataFrame(trades_log), index=False, run_id=getattr(self, "_run_id", None))
 
         # Einmalige Benchmark-Helferfunktion (außerhalb der Schleife)
         def _bench_metrics(ticker: str, eq_series: pd.Series):
@@ -1776,6 +1631,7 @@ def _build_cfg_from_config_and_cli(a: argparse.Namespace) -> BTConfig:
     regime_cfg = cfg_toml.get("regime") or {}
     limits_cfg = cfg_toml.get("limits") or {}
     universe_cfg = cfg_toml.get("universe") or {}
+    rebalance_cfg = cfg_toml.get("rebalance") or {}
 
     raw = (
             regime_cfg.get("regime_below_action")
@@ -1793,7 +1649,7 @@ def _build_cfg_from_config_and_cli(a: argparse.Namespace) -> BTConfig:
 
         start            = _coalesce(a.start,             cfg_toml.get("start"),          "2018-01-01"),
         end              = _coalesce(a.end,               cfg_toml.get("end"),            "2025-08-16"),
-        frequency        = _coalesce(a.frequency,         cfg_toml.get("frequency"),      "monthly"),
+        frequency        = _coalesce(a.frequency, rebalance_cfg.get("frequency"), cfg_toml.get("frequency"), "monthly"),
 
         # as_of=_coalesce(a.start, cfg_toml.get("as_of"), None),
         as_of=_coalesce(getattr(a, "as_of", None), cfg_toml.get("as_of"), None),
@@ -1839,7 +1695,8 @@ def _build_cfg_from_config_and_cli(a: argparse.Namespace) -> BTConfig:
             (limits_cfg.get("weight_round_step") if isinstance(limits_cfg, dict) else getattr(limits_cfg, "weight_round_step", None)),
             cfg_toml.get("weight_round_step"), 0.0),
         max_turnover_cap=_coalesce(getattr(a, "max_turnover_cap", None), cfg_toml.get("max_turnover_cap"), 0.0),
-        rebalance_every_n=_coalesce(getattr(a, "rebalance_every_n", None), cfg_toml.get("rebalance_every_n"), 1),
+        rebalance_every_n=_coalesce(getattr(a, "rebalance_every_n", None),
+                                     rebalance_cfg.get("rebalance_every_n"), cfg_toml.get("rebalance_every_n"), 1),
         # --- Normalize benchmark keys from CLI/TOML (accept - and _ variants) ---
         benchmark=bm_primary,
         benchmark_ticker=bm_primary,  # (nur setzen, wenn das Feld in BTConfig existiert)

@@ -11,7 +11,8 @@ import pandas as pd
 from pathlib import Path
 from aktien_oop.core_calc import CalcParams, calculate_portfolio, slice_to_window, _rank_desc_stable
 from .core_calc import (DataQualityError, quality_issue, validate_price_index, validate_prices,
-                        require_confirmed_regime, write_quality_failure, sector_mapping)
+                        require_confirmed_regime, write_quality_failure, sector_mapping, trading_calendar,
+                        prices_through)
 
 import logging
 import json
@@ -22,7 +23,11 @@ from .configuration_evidence import observe_runtime, evidence_snapshot
 from .data_client import DataClient
 from .engine import SignalEngine
 from .store import PortfolioStore, PositionSnapshot
-from .rebalance import Rebalancer
+from .rebalance import (
+    Rebalancer, TRADING_VENUE, cadence_period, daily_bar_available_at, latest_complete_session,
+    observation_day, observation_time, rebalance_time, scheduled_signal_days,
+    validate_execution_prices, validate_trading_symbols, write_pending_timing,
+)
 from .universe import load_tickers as load_universe_tickers, universe_hash
 
 def _json_default(obj):
@@ -228,7 +233,7 @@ class Runner:
         # Final clean
         return {k: v for k, v in d.items() if v > 0.0}
 
-    def _write_decision_bundle(self, as_of_raw, old_w, new_w, *, regime=None, turnover_raw=None, turnover_eff=None, first_run_no_prev_state=False) -> None:
+    def _write_decision_bundle(self, as_of_raw, old_w, new_w, *, regime=None, turnover_raw=None, turnover_eff=None, first_run_no_prev_state=False, timing=None) -> None:
 
         """
         Schreibt das Runner-Decision-Bundle als JSON.
@@ -277,6 +282,7 @@ class Runner:
         if isinstance(regime, dict):
             bundle["regime"] = regime
         # 4) Dateiname nur mit sauberem Datumsteil
+        bundle.update(timing or {})
         out = ddir / f"{prefix}_{run_ts}_{as_of_str}.json"
 
         out.write_text(
@@ -289,10 +295,13 @@ class Runner:
         """Liest das Universum aus Datei und normalisiert Yahoo-kompatibel."""
         try:
             raw = load_universe_tickers(str(self.universe_file))
+            validate_trading_symbols(raw, getattr(self.cfg, "as_of", None))
             ticks = sorted(set(normalize_ticker(t) for t in raw))
             if not ticks:
                 raise ValueError("Datei leer")
             return ticks
+        except DataQualityError:
+            raise
         except Exception as e:
             raise DataQualityError([quality_issue("INVALID_UNIVERSE", getattr(self.cfg,"as_of",None),
                 str(self.universe_file), field="ticker", detail=str(e))]) from e
@@ -308,27 +317,7 @@ class Runner:
             logging.info("Kein/ungültiges Sektor-Meta gefunden (%s) – Sektor-Limits ggf. inaktiv.", e)
             return {}
 
-    def _should_rebalance(self, last_dt) -> bool:
-        if self.cfg.force_rebalance:  # <— Force hat Vorrang
-            logging.info("Force-Rebalance aktiv – ignoriere Cadence.")
-            return True
-        if last_dt is None:
-            return True
-        # Monats-Cadence (Default)
-        return (pd.Timestamp.now().strftime("%Y-%m")
-                != pd.Timestamp(last_dt).strftime("%Y-%m"))
-
-    @staticmethod
-    def _same_period(a: pd.Timestamp, b: pd.Timestamp, freq: str) -> bool:
-        """Vergleicht zwei Zeitpunkte auf gleiche Woche/Monat (abhängig von freq)."""
-        if freq == "weekly":
-            # Woche mit Montags-Anker ist stabiler über Zeitzonen
-            return a.to_period("W-MON") == b.to_period("W-MON")
-        # Default: monatlich
-        return a.to_period("M") == b.to_period("M")
-
-    def _print_existing_positions(self) -> None:
-        snapshot = self.store.load_latest_positions_snapshot()
+    def _print_existing_positions(self, snapshot: PositionSnapshot) -> None:
         if snapshot is None:
             print("⚠️  Keine gespeicherten Positionen gefunden.")
             return
@@ -341,17 +330,6 @@ class Runner:
         sector_map = self._load_sector_map()
         if sector_map:
             pos["sector"] = pos["ticker"].map(sector_map)
-
-        # Letzte TopK-Metriken (volatility/stop_loss_pct) mergen, falls vorhanden
-        try:
-            topk = self.store.load_last_topk()
-            if not topk.empty:
-                pos = pos.merge(
-                    topk[["ticker", "volatility", "stop_loss_pct"]],
-                    on="ticker", how="left"
-                )
-        except Exception as e:
-            logging.debug("Konnte TopK-Metriken nicht mergen: %s", e)
 
         cols = ["as_of", "ticker", "sector", "rank", "score",
                 "volatility", "stop_loss_pct", "allocation_pct"]
@@ -403,8 +381,8 @@ class Runner:
         gap_filter = float(raw_gap or 0.0)
         max_active_names = _sec_get(lim_cfg, "max_active_names", getattr(cfg, "max_active_names", 8))
 
-        # Rebalance-Frequenz
-        rebalance_frequency = _sec_get(reb_cfg, "frequency", getattr(cfg, "rebalance_frequency", "monthly"))
+        # The loader has already applied the CLI override.
+        rebalance_frequency = getattr(cfg, "rebalance_frequency", None) or _sec_get(reb_cfg, "frequency", "monthly")
 
         return dict(
             period=period,
@@ -435,10 +413,6 @@ class Runner:
         _assign_attr(cfg, "period", norm["period"])
         _assign_attr(cfg, "max_active_names",
                      int(norm["max_active_names"]) if norm["max_active_names"] is not None else 0)
-
-        # as_of nur setzen, wenn vorhanden
-        if norm.get("as_of") is not None:
-            _assign_attr(cfg, "as_of", norm["as_of"])
 
     def _build_params(self, norm: dict) -> "CalcParams":
         """
@@ -498,7 +472,7 @@ class Runner:
                         gate_ticker="^GSPC", gate_adjusted=False,
                         gate_enabled=bool(cfg.require_above_sma),
                         legacy_exposure_active=False, legacy_voltarget_active=False,
-                        cadence="system_calendar_month_with_force_override",
+                        cadence="exchange_interval_end_with_force_override",
                         force_rebalance=cfg.force_rebalance,
                         sizing="equal_initial_weights", turnover_cap_effect="legacy_cost_only")
         return params
@@ -507,8 +481,9 @@ class Runner:
     # Main
     # ---------------------------
     def run(self) -> None:
-        observe_runtime(self.cfg, "RUN", core_invoked=False, decision=None,
-                        data_quality_status="pending", data_quality=[])
+        observe_runtime(self.cfg, "RUN", core_invoked=False, core_params_constructed=False,
+                        decision=None, decision_confirmed=False, data_quality_status="pending", data_quality=[], execution_status=None,
+                        signal_as_of=None, signal_forced=None, decision_time=None, execution_date=None, execution_time=None)
         try:
             return self._run_validated()
         except DataQualityError as error:
@@ -520,30 +495,71 @@ class Runner:
         # optional: run_id einmalig
         setup_logging(self.cfg.verbose, lib_debug=self.cfg.lib_debug, log_file=self.cfg.save_dir / "run.log")
 
-        def _assign_attr(obj, name, value):
-            """Hilfsfunktion, die auch mit (halb-)frozen Config-Objekten klarkommt."""
-            try:
-                object.__setattr__(obj, name, value)
-            except Exception:
-                setattr(obj, name, value)
-
-        # === NORMALIZE (Runner) – nur noch über _normalize_cfg ===
         cfg = self.cfg
-        #_assign_attr(cfg, "as_of", str((cfg.__getattribute__("core"))["as_of"]))
-        # --- AS-OF zentral ---
-        as_of_ts = (pd.Timestamp(self.cfg.as_of).normalize()
-                    if getattr(self.cfg, "as_of", None)
-                    else pd.Timestamp.today().normalize())
-        as_of_str = as_of_ts.strftime("%Y-%m-%d")
-        # NEU: Stichtag an DataClient/Engine durchreichen (Duck-Typing)
+        norm = self._normalize_cfg(as_of_str=getattr(cfg, "as_of", None))
+        requested = norm["as_of"]
+        now = pd.Timestamp.now(tz="UTC")
+        signal_cutoff = observation_time(requested, now)
+        later_as_of = getattr(cfg, "execution_as_of", None)
+        execution_cutoff = observation_time(later_as_of, now) if later_as_of else signal_cutoff
+        if execution_cutoff < signal_cutoff:
+            raise ValueError("execution_as_of cannot precede as_of")
+
+        day = observation_day(signal_cutoff)
+        calendar = trading_calendar(TRADING_VENUE, day - pd.Timedelta(days=45), day, "rebalance")
+        last_complete = latest_complete_session(calendar, signal_cutoff)
+        forced = cfg.force_rebalance
+        if forced:
+            signal_day = last_complete
+        else:
+            signal_day = scheduled_signal_days(calendar, day - pd.Timedelta(days=45), last_complete,
+                                               norm["rebalance"])[-1]
+        # A later invocation can observe an older outstanding execution, at its original close.
+        pending_files = [] if later_as_of else sorted(Path(cfg.save_dir).glob("RUN_timing_pending_*.json"))
+        for pending in pending_files:
+            pending_day = pd.Timestamp(pending.stem.removeprefix("RUN_timing_pending_"))
+            if pending_day > last_complete:
+                break
+            pending_calendar = trading_calendar(TRADING_VENUE, pending_day, day, "rebalance")
+            pending_event = rebalance_time(pending_calendar, pending_day)
+            if execution_cutoff >= daily_bar_available_at(pending_event.execution_date, pending_calendar.tz):
+                signal_day, calendar = pending_day, pending_calendar
+                break
+
+        event = rebalance_time(calendar, signal_day)
+        ready = execution_cutoff >= daily_bar_available_at(event.execution_date, calendar.tz)
+        as_of_str = signal_day.date().isoformat()
+        pending_file = cfg.save_dir / f"RUN_timing_pending_{as_of_str}.json"
+        proposal = json.loads(pending_file.read_text(encoding="utf-8")) if pending_file.exists() else None
+        signal_forced = proposal["forced"] if proposal is not None else forced
+        timing = dict(event.evidence("awaiting_validation" if ready else "pending"), signal_forced=signal_forced)
+        observe_runtime(cfg, "RUN", **timing, requested_as_of=requested, execution_as_of=later_as_of,
+                        execution_observed_through=execution_cutoff.isoformat(), force_rebalance=forced)
+
+        norm["as_of"] = as_of_str
+        self._apply_norm_to_cfg(norm, as_of_str=as_of_str)
         for obj in (self.data, self.engine):
             if hasattr(obj, "set_as_of"):
-                obj.set_as_of(as_of_ts)
+                obj.set_as_of(signal_day)
             elif hasattr(obj, "as_of"):
-                setattr(obj, "as_of", as_of_ts)
+                setattr(obj, "as_of", signal_day)
 
-        norm = self._normalize_cfg(as_of_str=as_of_str)
-        self._apply_norm_to_cfg(norm, as_of_str=as_of_str)
+        # A snapshot is dated at execution. Its signal date owns the cadence interval.
+        snapshot_bound = event.execution_date if ready else signal_day
+        last_snapshot = self.store.load_positions_snapshot_before(snapshot_bound + pd.Timedelta(days=1))
+        if last_snapshot is not None:
+            last_signal = last_snapshot.signal_as_of
+            if ready and last_snapshot.as_of == event.execution_date and last_signal != signal_day:
+                raise DataQualityError([quality_issue("EXECUTION_SNAPSHOT_CONFLICT", event.execution_date, "positions",
+                    field="snapshot", signal_as_of=as_of_str)])
+            if last_signal is None and not signal_forced:
+                last_signal = last_snapshot.as_of
+            if last_signal is not None and cadence_period(last_signal, norm["rebalance"]) == cadence_period(signal_day, norm["rebalance"]):
+                observe_runtime(cfg, "RUN", execution_status="already_confirmed")
+                logging.info("Signalintervall %s bereits bestätigt.", cadence_period(signal_day, norm["rebalance"]))
+                self._print_existing_positions(last_snapshot)
+                pending_file.unlink(missing_ok=True)
+                return
 
         logging.debug(
             "CFG(normalized/TOML): period=%s as_of=%s top_k=%s buffer_k=%s "
@@ -557,23 +573,6 @@ class Runner:
             norm["use_sector_limits"],
             norm["max_per_sector"],
         )
-
-        now = pd.Timestamp.now()
-        last_dt = self.store.last_rebalance_time()
-        logging.info("Force=%s, last_rebalance=%s", self.cfg.force_rebalance, last_dt)
-
-        # EINHEITLICH: nur diese Funktion entscheidet über Cadence/Force
-        if not self._should_rebalance(last_dt):
-            self._print_existing_positions()
-            logging.info(
-                "Bereits rebalanced in dieser %s – (--force/--force-rebalance) für sofort",
-                "Woche" if self.cfg.rebalance_frequency == "weekly" else "Monat"
-            )
-            return
-
-        else:
-            if self.cfg.force_rebalance:
-                logging.info("Force-Rebalance aktiv – ignoriere Cadence.")
 
         tickers = self.load_tickers()
         sector_map = self._load_sector_map()
@@ -607,36 +606,14 @@ class Runner:
             f"meta={self.universe_meta_file}"
         )
 
-        # Markt-Regime-Filter (S&P 500 > 200DMA?)
-        # --- Regime (zentral, as-of-korrekt) ---
         decision = self.data.regime_decision(self.cfg, as_of_str)
-        require_confirmed_regime(decision, as_of_str)
-
-        if not decision["ok"]:
-            logging.warning("Regime: %s | action=%s", decision["reason"], decision["action"])
-
-            # Logging/Meta schreiben wie bisher (runs_log / runs_meta_jsonl),
-            # aber als "aborted_reason" nimm decision["reason"].
-
-            if decision["action"] == "SELL":
-                # -> hier NICHT 'return' ohne Decision Bundle,
-                # sondern: new_weights = {} (oder nur CASH, wenn include_cash)
-                # und Turnover gegen old_w berechnen (wie normal).
-                pass
-
-            if decision["action"] == "HOLD":
-                # -> keep old_w unverändert, Turnover=0
-                pass
-
-            # Danach: entweder return (wenn du "aborted run" willst)
-            # oder normal weiter, aber mit erzwungenen weights.
-
-        # --- /Regime ---
+        observe_runtime(self.cfg, "RUN", decision=decision)
+        action = require_confirmed_regime(decision, as_of_str)
 
         # === Core-Calc Callbacks ===
         def _get_prices(universe, as_of, period, adjusted):
-            px = self.data.load_prices(universe, as_of, period, adjusted)
-            return px  # Core validates raw data before slicing or normalisation.
+            frame = self.data.load_prices(universe, as_of, period, adjusted)
+            return prices_through(frame, as_of)
 
         def _get_sectors(universe):
             # identische Meta wie oben geladen (sector_map)
@@ -672,10 +649,14 @@ class Runner:
         logging.debug("RUN CalcParams dump: %s", cp_path)
 
         # === prev_holdings für Turnover-Buffer (aus Snapshot VOR as_of) ===
-        prev_snapshot = self.store.load_positions_snapshot_before(as_of_str)  # BEFORE!
+        prev_snapshot = self.store.load_positions_snapshot_before(signal_day + pd.Timedelta(days=1))
+        if (prev_snapshot is not None and prev_snapshot.as_of == signal_day
+                and (prev_snapshot.signal_as_of is None or prev_snapshot.signal_as_of >= signal_day)):
+            prev_snapshot = self.store.load_positions_snapshot_before(signal_day)
         prev_df = None if prev_snapshot is None else prev_snapshot.positions
         old_w = self._weights_from_positions(prev_df) if prev_df is not None else {}
-        prev_holdings = list(old_w.keys())
+        prev_holdings = list(old_w)
+        validate_trading_symbols(prev_holdings, as_of_str)
 
         is_first_run = _is_first_run(prev_snapshot)
         if is_first_run:
@@ -690,29 +671,7 @@ class Runner:
         logging.debug("old_w n=%d sample=%s", len(old_w), list(old_w.items())[:5])
         logging.debug("prev_holdings n=%d tickers=%s", len(prev_holdings), prev_holdings)
 
-        # --- DEBUG: Preismatrix prüfen ---
-        probe = _get_prices(tickers, params.as_of, params.period, params.adjusted)
-        if probe is None or probe.empty:
-            raise DataQualityError([quality_issue("EMPTY_PRICES", params.as_of, "portfolio_prices")])
-        else:
-            probe = validate_price_index(probe, params.as_of, "portfolio_prices")
-            last_dt = probe.index.max()
-
-            first_dt = probe.index.min()
-            non_na_cols = int((probe.notna().any(axis=0)).sum())
-            logging.debug("Price matrix shape=%s first=%s last=%s nonNaCols=%d",
-                          tuple(probe.shape), str(first_dt), str(last_dt), non_na_cols)
-
-        # --- REGIME (Runner) ---
-        # Wichtig: params.as_of kann Timestamp sein -> als YYYY-MM-DD string normieren
-        as_of_regime = pd.Timestamp(params.as_of).strftime("%Y-%m-%d")
-
-        decision = self.data.regime_decision(self.cfg, as_of_regime)
-        logging.info("[DBG][REGIME][RUN] as_of=%s decision=%s", as_of_regime, decision)
-
-        action = require_confirmed_regime(decision, as_of_regime)
-        # ------------------------
-
+        as_of_regime = as_of_str
         observe_runtime(self.cfg, "RUN", params, decision=decision,
                         core_params_constructed=True)
         # Jetzt erst der Core-Call:
@@ -728,6 +687,7 @@ class Runner:
             if action == "HOLD" and prev_snapshot is None:
                 raise DataQualityError([quality_issue("UNKNOWN_PREVIOUS_STATE", as_of_regime, "positions", field="holdings")])
             if held:
+                probe = _get_prices(held, params.as_of, params.period, params.adjusted)
                 validate_prices(probe, held, as_of_regime, 1, "portfolio_prices", held=held)
             if action == "HOLD":
                 # Portfolio unverändert weiterführen
@@ -742,6 +702,25 @@ class Runner:
 
         observe_runtime(self.cfg, "RUN", data_quality_status="valid",
                         data_quality=[] if scores is None else scores.attrs.get("data_quality", []))
+        if proposal is not None:
+            if (proposal["target_weights"] != weights or proposal["old_weights"] != old_w
+                    or proposal["regime"]["action"] != action or proposal["frequency"] != norm["rebalance"]):
+                raise DataQualityError([quality_issue("SIGNAL_CHANGED_SINCE_PROPOSAL", as_of_str,
+                    "rebalance", field="target_weights", execution_date=timing["execution_date"])])
+        if not ready:
+            if proposal is None:
+                write_pending_timing(self.cfg.save_dir, "RUN", event, weights, regime=decision, forced=forced,
+                                     old_weights=old_w, frequency=norm["rebalance"])
+            logging.info("Signal %s ermittelt, Ausführung am %s ausstehend.", as_of_str, timing["execution_date"])
+            return
+
+        names = sorted({ticker for book in (old_w, weights) for ticker, weight in book.items()
+                        if ticker != "CASH" and weight > 0})
+        execution_prices = self.data.load_prices(names, timing["execution_date"], "1d", params.adjusted,
+                                                 exact_close=True) if names else None
+        validate_execution_prices(execution_prices, event, old_w, weights)
+        timing = dict(event.evidence("validated_model_close"), signal_forced=signal_forced)
+        observe_runtime(self.cfg, "RUN", **timing, decision_confirmed=True)
 
         debug_dir = Path("aktien_oop/debug")
         debug_dir.mkdir(exist_ok=True, parents=True)
@@ -781,18 +760,6 @@ class Runner:
         if not weights or sum(abs(v) for v in weights.values()) == 0.0:
             logging.error("Core returned EMPTY weights. universe=%d  as_of=%s", len(tickers), params.as_of)
 
-        # --- DEBUG: gezielte Probe für BT-Titel ---
-        _bt_names = ["GEV", "PLTR", "STX"]
-        probe3 = _get_prices(_bt_names, params.as_of, params.period, params.adjusted)
-        if probe3 is None or probe3.empty:
-            logging.error("Probe(GEV,PLTR,STX) EMPTY")
-        else:
-            logging.debug("Probe(GEV,PLTR,STX) shape=%s last=%s cols=%s last_row=%s",
-                          tuple(probe3.shape),
-                          str(probe3.index.max()),
-                          list(probe3.columns),
-                          probe3.tail(1).to_dict(orient="records"))
-
         # === 'sel' DataFrame aus den Ergebnissen bauen (für Logs/Output) ===
         sel_ticks = list(weights.keys())
         sel = pd.DataFrame({"ticker": list(weights.keys())})
@@ -830,10 +797,6 @@ class Runner:
         # --- Decision-Bundle (Runner) ---
         if getattr(self.cfg, "dump_decision_bundles", False):
             # alte Gewichte (aus letzter positions.csv)
-            prev_snapshot = self.store.load_positions_snapshot_before(as_of_str)
-            prev_df = None if prev_snapshot is None else prev_snapshot.positions
-            old_w = self._weights_from_positions(prev_df) if prev_df is not None else {}
-
             # neue Gewichte (aus aktueller Auswahl)
             new_w = {str(k): float(v) for k, v in weights.items() if float(v) > 0.0}
 
@@ -884,6 +847,7 @@ class Runner:
                 turnover_raw=turnover_raw,
                 turnover_eff=turnover_eff,
                 first_run_no_prev_state=is_first_run,
+                timing=timing,
             )
 
         self.store.append_csv(self.store.topk_log, sel)
@@ -909,6 +873,7 @@ class Runner:
             sector_counts = sel["ticker"].map(sector_map).fillna("Unknown").value_counts().to_dict()
         meta = {
             "as_of": as_of_str,
+            **timing,
             "universe_name": self.universe_name,
             "universe_file": str(self.universe_file),
             "universe_len": len(tickers),
@@ -1021,7 +986,9 @@ class Runner:
 
         logging.info("Filter-Statistik: %s", dict(self.engine.fail_counts))
 
-        self.store.save_positions(sel, snapshot_as_of=as_of_str)
+        self.store.save_positions(sel.assign(as_of=event.execution_date),
+                                  snapshot_as_of=event.execution_date, signal_as_of=signal_day)
+        pending_file.unlink(missing_ok=True)
 
         filter_stats = locals().get("filter_stats", {})
 
