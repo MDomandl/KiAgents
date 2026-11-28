@@ -28,11 +28,6 @@ def test_backtest_writes_empty_position_snapshot_with_stable_schema(tmp_path, mo
         )
 
     monkeypatch.setattr(backtest, "download_close", fake_download_close)
-    monkeypatch.setattr(
-        backtest,
-        "calculate_portfolio",
-        lambda *args, **kwargs: ({}, pd.Series(dtype=float)),
-    )
 
     cfg = BTConfig(
         tickers_file=str(tickers_path),
@@ -52,7 +47,13 @@ def test_backtest_writes_empty_position_snapshot_with_stable_schema(tmp_path, mo
         benchmark="SPY",
     )
 
-    Backtester(cfg).run()
+    tester = Backtester(cfg)
+    monkeypatch.setattr(
+        tester.data,
+        "regime_decision",
+        lambda *_: {"ok": False, "action": "SELL", "status": "valid"},
+    )
+    tester.run()
 
     positions = pd.read_csv(save_dir / "bt_monthly_1x1_positions.csv", comment="#")
 

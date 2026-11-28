@@ -25,7 +25,8 @@ from typing import Optional, List, Dict, Tuple, Any
 from aktien_oop.core_calc import CalcParams, calculate_portfolio, _rank_desc_stable
 from .core_calc import (DataQualityError, quality_issue, validate_price_index, validate_prices,
                         require_confirmed_regime, write_quality_failure, sector_mapping, trading_calendar,
-                        prices_through)
+                        prices_through, trade_number, validate_trade_weights, weight_turnover,
+                        legacy_capped_turnover, full_budget_turnover, transaction_cost_rate)
 from .rebalance import (
     TRADING_TIMEZONE, TRADING_VENUE, latest_complete_session, observation_day,
     observation_time, rebalance_time, scheduled_signal_days, validate_execution_prices,
@@ -635,13 +636,6 @@ def _period_to_days(period) -> int:
         m = re.search(r"\d+", str(period))
         return int(m.group(0)) if m else 252
 
-def _calc_turnover(old_w: dict[str, float], new_w: dict[str, float]) -> float:
-    old = pd.Series(old_w, dtype=float)
-    new = pd.Series(new_w, dtype=float)
-    aligned = pd.concat([old, new], axis=1).fillna(0.0)
-    aligned.columns = ["old", "new"]
-    return float((aligned["old"] - aligned["new"]).abs().sum() / 2.0)
-
 # ---------------------------------------
 # Backtester
 # ---------------------------------------
@@ -668,7 +662,8 @@ class Backtester:
         observe_runtime(self.cfg, "BT", core_invoked=False, core_params_constructed=False,
                         decision=None, decision_confirmed=False, data_quality_status="pending", data_quality=[],
                         execution_status=None, signal_as_of=None, decision_time=None,
-                        execution_date=None, execution_time=None,
+                        execution_date=None, execution_time=None, turnover_d4=None,
+                        cost_d4_estimate=None, cost_booked=None,
                         legacy_exposure_active=False, legacy_voltarget_active=False,
                         equity_uses_legacy_scaling=False,
                         legacy_exposure_diagnostics=self.cfg.legacy_exposure_diagnostics,
@@ -684,6 +679,10 @@ class Backtester:
             raise
 
     def _run_validated(self):
+        cost_bps = trade_number(self.cfg.cost_bps, self.cfg.start, "cost_bps")
+        slippage_bps = trade_number(self.cfg.slippage_bps, self.cfg.start, "slippage_bps")
+        turnover_cap = trade_number(self.cfg.max_turnover_cap, self.cfg.start, "max_turnover_cap")
+        friction_eps = trade_number(self.cfg.friction_eps, self.cfg.start, "friction_eps")
         print(f"[BT] version={__BT_VERSION__}")
         # --- Self-fingerprint: sicherstellen, dass wir denselben Code sehen ---
         try:
@@ -977,9 +976,11 @@ class Backtester:
                 # Finalisierung
                 include_cash=bool(getattr(self.cfg, "include_cash", False)),
                 weight_round_step=float(getattr(self.cfg, "weight_round_step", 0.0)),
-                max_turnover_cap=float(getattr(self.cfg, "max_turnover_cap", 1.0)),
-                friction_eps=float(getattr(self.cfg, "friction_eps", 0.0)),
+                max_turnover_cap=turnover_cap,
+                friction_eps=friction_eps,
                 friction_eps_pct=float(getattr(self.cfg, "friction_eps_pct", 0.0)),
+                cost_bps=cost_bps,
+                slippage_bps=slippage_bps,
 
                 dump_scores=True,
                 dump_selection=bool(getattr(self.cfg, "dump_selection", False)),
@@ -992,23 +993,25 @@ class Backtester:
                             gate_enabled=bool(self.cfg.require_above_sma),
                             benchmark=self.cfg.benchmark,
                             frequency=self.cfg.frequency,
-                            cost_bps=self.cfg.cost_bps, slippage_bps=self.cfg.slippage_bps,
-                            sizing="equal_initial_weights", turnover_cap_effect="legacy_cost_only")
+                            cost_bps=cost_bps, slippage_bps=slippage_bps,
+                            sizing="equal_initial_weights", turnover_cap_effect="legacy_cost_only",
+                            cost_booking_method="legacy_capped_turnover",
+                            cost_d4_basis="fixed_weight_diagnostic",
+                            turnover_d4=None, cost_d4_estimate=None, cost_booked=None)
             decision = self.data.regime_decision(self.cfg, _asof_str)
             observe_runtime(self.cfg, "BT", core_invoked=False, decision=decision)
             action = require_confirmed_regime(decision, _asof_str)
             observe_runtime(self.cfg, "BT", core_params_constructed=True, cadence_skipped=False)
             print(f"[DBG][REGIME] as_of={_asof_str} decision={decision}")
             if not decision["ok"]:
-                if action == "HOLD" and not _old_weights_snapshot:
+                scores_ser = None
+                if action == "HOLD" and not _old_weights_snapshot and not trades_log:
                     raise DataQualityError([quality_issue("UNKNOWN_PREVIOUS_STATE", _asof_str, "positions", field="holdings")])
                 held = [t for t, w in _old_weights_snapshot.items() if t != "CASH" and float(w) > 0]
                 if held:
                     validate_prices(prices_all, held, _asof_str, 1, "backtest_preload", held=held)
                 if decision["action"] == "HOLD":
                     new_w_dict = _old_weights_snapshot.copy()
-                    scores_ser = None  # kann None bleiben; optional
-                    # dann Turnover=0, trade_cost=0, usw. (oder einfach im Turnover-Block rauskommt)
                 elif decision["action"] == "SELL":
                     if bool(getattr(self.cfg, "include_cash", False)):
                         new_w_dict = {"CASH": 1.0}
@@ -1027,6 +1030,9 @@ class Backtester:
                     prev_weights=_old_weights_snapshot,
                 )
 
+            validate_trading_symbols((ticker for ticker in new_w_dict if isinstance(ticker, str)), _asof_str)
+            new_w_dict = validate_trade_weights(new_w_dict, _asof_str, "target_weights",
+                                                require_complete=action == "PROCEED")
             observe_runtime(self.cfg, "BT", data_quality_status="valid",
                             data_quality=[] if scores_ser is None else scores_ser.attrs.get("data_quality", []))
 
@@ -1038,8 +1044,9 @@ class Backtester:
             # >>> DEBUG-DUMP NUR FÜR LOCKSTEP-TAG 2025-10-08
             if d.strftime("%Y-%m-%d") == "2025-10-08":
                 self._dbg(f"[BT/DBG] as_of={d} universe_len={len(universe)} examples={list(universe)[:10]}")
-                self._dbg(
-                    f"[BT/DBG] scores_nonNa={scores_ser.dropna().sort_values(ascending=False).head(15).to_dict()}")
+                if scores_ser is not None:
+                    self._dbg(
+                        f"[BT/DBG] scores_nonNa={scores_ser.dropna().sort_values(ascending=False).head(15).to_dict()}")
                 self._dbg(f"[BT/DBG] new_w_dict={dict(sorted(new_w_dict.items(), key=lambda x: -x[1])[:15])}")
             # <<< DEBUG-DUMP ENDE
 
@@ -1048,19 +1055,21 @@ class Backtester:
                 continue
 
             validate_execution_prices(px, event, _old_weights_snapshot, new_w_dict)
+            raw_turnover = weight_turnover(_old_weights_snapshot, new_w_dict)
+            turnover_eff = legacy_capped_turnover(raw_turnover, turnover_cap)
+            trade_cost = transaction_cost_rate(turnover_eff, cost_bps, slippage_bps)
+            if trade_cost >= 1.0:
+                raise DataQualityError([quality_issue("INVALID_MODEL_COST", _asof_str, "configuration",
+                                                      field="trade_cost")])
+            # Unit starting capital and model liquidations leave the BT in cash.
+            # Nonempty legacy snapshots do not provide drifted pre-trade weights.
+            previous_for_d4 = _old_weights_snapshot or {"CASH": 1.0}
+            turnover_d4 = full_budget_turnover(previous_for_d4, new_w_dict, action=action)
+            cost_d4_estimate = transaction_cost_rate(turnover_d4, cost_bps, slippage_bps)
             mark_through(event.execution_date)
             timing = event.evidence("validated_model_close")
-            observe_runtime(self.cfg, "BT", **timing, decision_confirmed=True)
-
-            # 5) Turnover/Cost EINMAL (alt vs. neu) — vor cur_weights-Update!
-            raw_turnover = _calc_turnover(_old_weights_snapshot, new_w_dict)
-
-            _cap = float(self.cfg.max_turnover_cap or 0.0)
-            turnover_eff = min(raw_turnover, _cap) if _cap > 0.0 else raw_turnover
-
-            _cost_bps = float(getattr(self.cfg, "cost_bps", 0.0) or 0.0)
-            _slip_bps = float(getattr(self.cfg, "slippage_bps", 0.0) or 0.0)
-            trade_cost = turnover_eff * ((_cost_bps + _slip_bps) / 10000.0)
+            observe_runtime(self.cfg, "BT", **timing, decision_confirmed=True,
+                            turnover_d4=turnover_d4, cost_d4_estimate=cost_d4_estimate, cost_booked=trade_cost)
 
             # 6) cur_weights setzen (nach Turnover-Berechnung)
             cur_weights = pd.Series(new_w_dict, dtype=float)
@@ -1107,13 +1116,18 @@ class Backtester:
             old_set = {t for t, w in _old_ws.items() if t != "CASH" and float(w) > 0.0}
             new_set = {t for t, w in _new_ws.items() if t != "CASH" and float(w) > 0.0}
             date_str = timing["execution_date"]
-            turn_for_log = float(locals().get("turnover_eff", locals().get("turnover", 0.0)))
+            turn_for_log = turnover_eff
 
             trades_log.append({
                 "date": date_str,
                 **timing,
                 "turnover": turn_for_log,
+                "turnover_raw": raw_turnover,
+                "turnover_eff": turnover_eff,
                 "trade_cost": float(trade_cost),
+                "turnover_d4": turnover_d4,
+                "cost_d4_estimate": cost_d4_estimate,
+                "cost_booking_method": "legacy_capped_turnover",
                 "enter": ",".join(sorted(new_set - old_set)),
                 "exit": ",".join(sorted(old_set - new_set)),
             })
@@ -1173,10 +1187,6 @@ class Backtester:
                         except Exception:
                             return {}
 
-                # Roh-/Eff-Turnover robust aus locals
-                _t_raw = float(locals().get("raw_turnover", float("nan")))
-                _t_eff = float(locals().get("turnover_eff", float("nan")))
-
                 # Alte Gewichte als Series für das Bundle (vor dem Rebalance)
                 try:
                     _old_ws_dict = _old_weights_snapshot if isinstance(_old_weights_snapshot, dict) else {}
@@ -1205,8 +1215,8 @@ class Backtester:
                     # diese Variablen sind an der Stelle vorhanden:
                     "old_weights": _series_to_dict(old_sorted),  # vor dem Rebalance
                     "new_weights": _series_to_dict(eff_new),  # finale Gewichte
-                    "turnover_raw": _t_raw,
-                    "turnover_eff": _t_eff,
+                    "turnover_raw": raw_turnover,
+                    "turnover_eff": turnover_eff,
                     "holdings": list(eff_new.sort_values(ascending=False).index),
                 }
 
@@ -1260,8 +1270,11 @@ class Backtester:
                     },
                     old_weights=_series_to_dict(old_sorted),
                     new_weights=_series_to_dict(eff_new),
-                    turnover_raw=float(locals().get("raw_turnover", float("nan"))),
-                    turnover_eff=float(locals().get("turnover_eff", float("nan"))),
+                    turnover_raw=raw_turnover,
+                    turnover_eff=turnover_eff,
+                    turnover_d4=turnover_d4,
+                    cost_d4_estimate=cost_d4_estimate,
+                    cost_booked=trade_cost,
                     holdings=list(eff_new.sort_values(ascending=False).index),
                     universe_name=self.universe_name,
                     universe_file=self.universe_file,
@@ -1304,7 +1317,8 @@ class Backtester:
         positions = pd.concat(positions_log, ignore_index=True) if positions_log else pd.DataFrame(columns=position_columns)
         trade_columns = ["date", "signal_as_of", "decision_time", "execution_date", "execution_time",
                          "execution_status", "price_history_provenance", "binding_eligible",
-                         "turnover", "trade_cost", "enter", "exit"]
+                         "turnover", "trade_cost", "enter", "exit", "turnover_raw", "turnover_eff",
+                         "turnover_d4", "cost_d4_estimate", "cost_booking_method"]
         _to_csv_with_runid(pos_path, positions, index=False, run_id=getattr(self, "_run_id", None))
         _to_csv_with_runid(trd_path, pd.DataFrame(trades_log, columns=trade_columns),
                            index=False, run_id=getattr(self, "_run_id", None))
@@ -1397,6 +1411,7 @@ class Backtester:
             f"Volatility:   {vol_ann:6.2%} |  Sharpe(0%): {sharpe:4.2f}",
             f"Max DD:       {mdd:7.2%}   [{dd_start.date()} -> {dd_end.date()}]",
             f"Avg Turnover: {avg_turnover:6.2%} |  Avg Cost: {avg_cost:6.4f}",
+            "Costs use the legacy capped-turnover model. D4 estimates are reported separately.",
             "",
             *comparison_lines,
         ]

@@ -175,7 +175,10 @@ def attach_evidence(cfg, kind, raw, cli, sources):
             "vol_days": "passed but not read by the current core scoring path",
             "use_under_sma/sma_days": "passed but not read; scoring uses its score_days-derived SMA penalty",
             "min_volume": "conditional on Volume input; close-only matrices have no Volume filter",
-            "max_turnover_cap": "not a core trade limiter; legacy outer cost-turnover only",
+            "friction_eps": "absolute per-name delta before weight normalization",
+            "friction_eps_pct": "passed but not applied",
+            "weight_round_step": "passed but not applied to model weights",
+            "max_turnover_cap": "not a core trade limiter; outside the core for legacy turnover",
         },
     }
     known = set(_OUTPUT_KEYS)

@@ -12,7 +12,9 @@ from pathlib import Path
 from aktien_oop.core_calc import CalcParams, calculate_portfolio, slice_to_window, _rank_desc_stable
 from .core_calc import (DataQualityError, quality_issue, validate_price_index, validate_prices,
                         require_confirmed_regime, write_quality_failure, sector_mapping, trading_calendar,
-                        prices_through)
+                        prices_through, trade_number, validate_trade_weights, weight_turnover,
+                        complete_weight_budget, legacy_capped_turnover, full_budget_turnover,
+                        transaction_cost_rate)
 
 import logging
 import json
@@ -89,12 +91,15 @@ def _write_runner_friction_debug(
     prev_weights: dict[str, float],
     final_weights: dict[str, float],
     friction_eps: float,
+    friction_weights: tuple[dict[str, float], dict[str, float]] | None = None,
 ) -> None:
     dump_path = Path("aktien_oop/dumps") / f"weights_RUN_{as_of_str}.csv"
 
     target_weights: dict[str, float] = {}
     after_friction_weights: dict[str, float] = {}
-    if dump_path.exists():
+    if friction_weights is not None:
+        target_weights, after_friction_weights = friction_weights
+    elif dump_path.exists():
         df_dump = pd.read_csv(dump_path)
         for row in df_dump.to_dict(orient="records"):
             ticker = str(row.get("ticker", "")).strip()
@@ -119,7 +124,9 @@ def _write_runner_friction_debug(
             "target_weight_before_friction": target_weight,
             "abs_delta": abs(target_weight - prev_weight),
             "effective_friction_eps": float(friction_eps or 0.0),
-            "friction_action": _classify_friction_action(prev_weight, target_weight, float(friction_eps or 0.0)),
+            "friction_action": _classify_friction_action(
+                prev_weight, target_weight, friction_eps if prev_weights else 0.0
+            ),
             "weight_after_friction": weight_after_friction,
             "final_weight": final_weight,
         })
@@ -199,41 +206,41 @@ class Runner:
     # ---------------------------
     # --- Decision-Bundle Helpers ---
     @staticmethod
-    def _weights_from_positions(df: pd.DataFrame) -> dict[str, float]:
+    def _weights_from_positions(df: pd.DataFrame | None, as_of: str | None = None) -> dict[str, float]:
         if df is None or df.empty:
             return {}
 
         d: dict[str, float] = {}
+        seen: set[str] = set()
+        has_weights = "weight" in df and df["weight"].notna().any()
         for _, r in df.iterrows():
-            t = str(r.get("ticker") or "").strip()
-            if not t:
-                continue
-
-            # Prefer true weights if present (0..1)
-            w = r.get("weight", None)
-            if w is not None:
+            raw_ticker = r.get("ticker")
+            ticker = raw_ticker.strip() if isinstance(raw_ticker, str) else ""
+            canonical = normalize_ticker(ticker)
+            if not canonical or canonical in seen:
+                raise DataQualityError([quality_issue("INVALID_SNAPSHOT_TICKER", as_of, "positions",
+                                                       ticker=ticker or None, field="ticker")])
+            seen.add(canonical)
+            validate_trading_symbols((ticker,), as_of)
+            # A complete legacy snapshot can have only allocation_pct, even
+            # when newer snapshots in the same CSV added a weight column.
+            field = "weight" if has_weights else "allocation_pct"
+            raw = r.get(field)
+            if not has_weights:
                 try:
-                    v = float(w)
-                    if v > 0:
-                        d[t] = v
-                    continue
-                except Exception:
+                    raw = float(raw) / 100.0 if not isinstance(raw, (bool, np.bool_)) else raw
+                except (TypeError, ValueError, OverflowError):
                     pass
+            weight = trade_number(raw, as_of, field, ticker=ticker)
+            if weight > 0.0:
+                d[canonical] = weight
+        if has_weights and not complete_weight_budget(d):
+            raise DataQualityError([quality_issue("INVALID_SNAPSHOT_BUDGET", as_of, "positions", field="weight")])
+        return d
 
-            # Fallback for older files: allocation_pct (0..100)
-            ap = r.get("allocation_pct", None)
-            if ap is not None:
-                try:
-                    v = float(ap) / 100.0
-                    if v > 0:
-                        d[t] = v
-                except Exception:
-                    pass
-
-        # Final clean
-        return {k: v for k, v in d.items() if v > 0.0}
-
-    def _write_decision_bundle(self, as_of_raw, old_w, new_w, *, regime=None, turnover_raw=None, turnover_eff=None, first_run_no_prev_state=False, timing=None) -> None:
+    def _write_decision_bundle(self, as_of_raw, old_w, new_w, *, regime=None, turnover_raw=None,
+                               turnover_eff=None, turnover_d4=None, cost_d4_estimate=None,
+                               first_run_no_prev_state=False, timing=None) -> None:
 
         """
         Schreibt das Runner-Decision-Bundle als JSON.
@@ -272,6 +279,9 @@ class Runner:
             "new_weights": _series_to_dict(new_w),
             "turnover_raw": float(turnover_raw) if turnover_raw is not None else None,
             "turnover_eff": float(turnover_eff) if turnover_eff is not None else None,
+            "turnover_d4": turnover_d4,
+            "cost_d4_estimate": cost_d4_estimate,
+            "cost_booked": None,
             "first_run_no_prev_state": bool(first_run_no_prev_state),
             "universe_name": self.universe_name,
             "universe_file": str(self.universe_file),
@@ -452,11 +462,11 @@ class Runner:
             # === Finalisierung / Sizing ===
             include_cash=bool(getattr(cfg, "include_cash", False)),
             weight_round_step=float(getattr(cfg, "weight_round_step", 0.0)),
-            max_turnover_cap=float(getattr(cfg, "max_turnover_cap", 1.0)),
-            friction_eps=float(getattr(cfg, "friction_eps", 0.0)),
+            max_turnover_cap=trade_number(cfg.max_turnover_cap, norm["as_of"], "max_turnover_cap"),
+            friction_eps=trade_number(cfg.friction_eps, norm["as_of"], "friction_eps"),
             friction_eps_pct=float(getattr(cfg, "friction_eps_pct", 0.0)),
-            cost_bps=float(getattr(cfg, "cost_bps", 0.0)),
-            slippage_bps=float(getattr(cfg, "slippage_bps", 0.0)),
+            cost_bps=trade_number(getattr(cfg, "cost_bps", 0.0), norm["as_of"], "cost_bps"),
+            slippage_bps=trade_number(getattr(cfg, "slippage_bps", 0.0), norm["as_of"], "slippage_bps"),
 
             # === Meta ===
             rebalance=norm["rebalance"],
@@ -475,7 +485,8 @@ class Runner:
                         legacy_diagnostics_status="not_supported_in_runner",
                         cadence="exchange_interval_end_with_force_override",
                         force_rebalance=cfg.force_rebalance,
-                        sizing="equal_initial_weights", turnover_cap_effect="legacy_cost_only")
+                        sizing="equal_initial_weights", turnover_cap_effect="legacy_diagnostic_only",
+                        cost_booking_method="none", cost_d4_basis="snapshot_weight_diagnostic")
         return params
 
     # ---------------------------
@@ -484,7 +495,8 @@ class Runner:
     def run(self) -> None:
         observe_runtime(self.cfg, "RUN", core_invoked=False, core_params_constructed=False,
                         decision=None, decision_confirmed=False, data_quality_status="pending", data_quality=[], execution_status=None,
-                        signal_as_of=None, signal_forced=None, decision_time=None, execution_date=None, execution_time=None)
+                        signal_as_of=None, signal_forced=None, decision_time=None, execution_date=None, execution_time=None,
+                        turnover_d4=None, cost_d4_estimate=None, cost_booked=None)
         try:
             return self._run_validated()
         except DataQualityError as error:
@@ -620,13 +632,6 @@ class Runner:
             # identische Meta wie oben geladen (sector_map)
             return {t: sector_map.get(t, "UNKNOWN") for t in universe}
 
-        def _turnover(old_d: dict, new_d: dict) -> float:
-            keys = set(old_d.keys()) | set(new_d.keys())
-            s = 0.0
-            for k in keys:
-                s += abs(float(old_d.get(k, 0.0)) - float(new_d.get(k, 0.0)))
-            return s / 2.0
-
         # === CalcParams aus normalisierter cfg ===
         cfg = self.cfg  # Kurzalias
 
@@ -655,9 +660,8 @@ class Runner:
                 and (prev_snapshot.signal_as_of is None or prev_snapshot.signal_as_of >= signal_day)):
             prev_snapshot = self.store.load_positions_snapshot_before(signal_day)
         prev_df = None if prev_snapshot is None else prev_snapshot.positions
-        old_w = self._weights_from_positions(prev_df) if prev_df is not None else {}
+        old_w = self._weights_from_positions(prev_df, as_of_str)
         prev_holdings = list(old_w)
-        validate_trading_symbols(prev_holdings, as_of_str)
 
         is_first_run = _is_first_run(prev_snapshot)
         if is_first_run:
@@ -701,10 +705,17 @@ class Runner:
             else:
                 raise DataQualityError([quality_issue("UNKNOWN_REGIME", as_of_regime, "regime")])
 
+        validate_trading_symbols((ticker for ticker in weights if isinstance(ticker, str)), as_of_str)
+        weights = validate_trade_weights(weights, as_of_str, "target_weights",
+                                        require_complete=action == "PROCEED", normalize_symbols=True)
         observe_runtime(self.cfg, "RUN", data_quality_status="valid",
                         data_quality=[] if scores is None else scores.attrs.get("data_quality", []))
         if proposal is not None:
-            if (proposal["target_weights"] != weights or proposal["old_weights"] != old_w
+            proposed_target = validate_trade_weights(proposal["target_weights"], as_of_str, "target_weights",
+                                                     normalize_symbols=True)
+            proposed_previous = validate_trade_weights(proposal["old_weights"], as_of_str, "old_weights",
+                                                       normalize_symbols=True)
+            if (proposed_target != weights or proposed_previous != old_w
                     or proposal["regime"]["action"] != action or proposal["frequency"] != norm["rebalance"]):
                 raise DataQualityError([quality_issue("SIGNAL_CHANGED_SINCE_PROPOSAL", as_of_str,
                     "rebalance", field="target_weights", execution_date=timing["execution_date"])])
@@ -720,8 +731,11 @@ class Runner:
         execution_prices = self.data.load_prices(names, timing["execution_date"], "1d", params.adjusted,
                                                  exact_close=True) if names else None
         validate_execution_prices(execution_prices, event, old_w, weights)
+        turnover_d4 = full_budget_turnover(None if is_first_run else old_w, weights, action=action)
+        cost_d4_estimate = transaction_cost_rate(turnover_d4, params.cost_bps, params.slippage_bps)
         timing = dict(event.evidence("validated_model_close"), signal_forced=signal_forced)
-        observe_runtime(self.cfg, "RUN", **timing, decision_confirmed=True)
+        observe_runtime(self.cfg, "RUN", **timing, decision_confirmed=True,
+                        turnover_d4=turnover_d4, cost_d4_estimate=cost_d4_estimate)
 
         debug_dir = Path("aktien_oop/debug")
         debug_dir.mkdir(exist_ok=True, parents=True)
@@ -743,13 +757,15 @@ class Runner:
                 df_w = df_w.sort_values("weight", ascending=False)
             df_w.to_csv(debug_dir / f"RUN_weights_{safe_as_of}.csv", index=False)
 
-            if bool(getattr(self.cfg, "dump_weights", False) or getattr(self.cfg, "dump_friction_debug", False)):
+            friction_weights = scores.attrs.get("friction_weights") if isinstance(scores, pd.Series) else None
+            if friction_weights is not None:
                 _write_runner_friction_debug(
                     debug_dir=debug_dir,
                     as_of_str=safe_as_of,
                     prev_weights={str(k): float(v) for k, v in old_w.items()},
                     final_weights={str(k): float(v) for k, v in weights.items()},
-                    friction_eps=float(getattr(params, "friction_eps", 0.0) or 0.0),
+                    friction_eps=params.friction_eps,
+                    friction_weights=friction_weights,
                 )
 
         logging.debug(
@@ -806,18 +822,11 @@ class Runner:
             ticks = self.load_tickers()
             univ_sha = universe_hash(ticks)
 
-            old_w_dict = old_w  # dict
-            new_w_dict = weights  # dict
             turnover_raw = None
             turnover_eff = None
             if not is_first_run:
-                turnover_raw = _turnover(old_w_dict, new_w_dict)
-                cap = float(getattr(self.cfg, "max_turnover_cap", 0.0) or 0.0)
-                turnover_eff = min(turnover_raw, cap) if cap > 0 else turnover_raw
-            else:
-                # First-Run: Turnover bewusst nicht definieren
-                turnover_raw = None
-                turnover_eff = None
+                turnover_raw = weight_turnover(old_w, weights)
+                turnover_eff = legacy_capped_turnover(turnover_raw, params.max_turnover_cap)
 
             logging.info(
                 "[LOCKSTEP][RUN] as_of=%s top_k=%d buffer_k=%d use_sector_limits=%s max_per_sector=%s "
@@ -847,6 +856,8 @@ class Runner:
                 regime=decision,  # falls du decision schon erzeugst (HOLD/SELL/PROCEED)
                 turnover_raw=turnover_raw,
                 turnover_eff=turnover_eff,
+                turnover_d4=turnover_d4,
+                cost_d4_estimate=cost_d4_estimate,
                 first_run_no_prev_state=is_first_run,
                 timing=timing,
             )

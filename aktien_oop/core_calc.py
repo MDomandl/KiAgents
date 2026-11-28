@@ -6,7 +6,12 @@ import pandas as pd
 from pathlib import Path
 import json
 import logging
+import math
 import numpy as np
+from .config import normalize_ticker
+
+
+WEIGHT_BUDGET_TOLERANCE = 1e-10
 
 
 class DataQualityError(ValueError):
@@ -20,6 +25,71 @@ class DataQualityError(ValueError):
 def quality_issue(code, as_of, source, *, ticker=None, field="Close", severity="blocking", **details):
     return dict(code=code, severity=severity, ticker=ticker, field=field,
                 as_of=str(as_of)[:10], source=source, **details)
+
+
+def trade_number(value, as_of, field, *, ticker=None):
+    """Read a finite nonnegative weight or effective trade parameter."""
+    try:
+        number = float(value) if not isinstance(value, (bool, np.bool_)) else math.nan
+    except (TypeError, ValueError, OverflowError):
+        number = math.nan
+    if (not math.isfinite(number) or number < 0.0
+            or (ticker is not None and number > 1.0 + WEIGHT_BUDGET_TOLERANCE)):
+        source = "portfolio_weights" if ticker is not None else "configuration"
+        code = "INVALID_TRADE_WEIGHT" if ticker is not None else "INVALID_TRADE_PARAMETER"
+        raise DataQualityError([quality_issue(code, as_of, source, ticker=ticker, field=field)])
+    return number
+
+
+def complete_weight_budget(weights):
+    return math.isclose(math.fsum(weights.values()), 1.0, rel_tol=0.0, abs_tol=WEIGHT_BUDGET_TOLERANCE)
+
+
+def validate_trade_weights(weights, as_of, field, *, require_complete=False, normalize_symbols=False):
+    valid = {}
+    seen = set()
+    for ticker, weight in weights.items():
+        canonical = normalize_ticker(ticker) if isinstance(ticker, str) else ""
+        if not canonical or canonical in seen:
+            raise DataQualityError([quality_issue("INVALID_TRADE_TICKER", as_of, "portfolio_weights",
+                                                   ticker=ticker, field=field)])
+        seen.add(canonical)
+        # BT retains the symbols used by its preload and scoring paths.
+        valid[canonical if normalize_symbols else ticker] = trade_number(weight, as_of, field, ticker=ticker)
+    if require_complete and not complete_weight_budget(valid):
+        raise DataQualityError([quality_issue("INVALID_TARGET_BUDGET", as_of, "portfolio_weights", field=field)])
+    return valid
+
+
+def weight_turnover(previous, target):
+    """Half L1 of validated, alias-unique books, including explicit CASH."""
+    previous = {normalize_ticker(ticker): weight for ticker, weight in previous.items()}
+    target = {normalize_ticker(ticker): weight for ticker, weight in target.items()}
+    return math.fsum(abs(float(target.get(ticker, 0.0)) - float(previous.get(ticker, 0.0)))
+                     for ticker in previous.keys() | target.keys()) / 2.0
+
+
+def legacy_capped_turnover(raw, cap):
+    return min(raw, cap) if cap > 0.0 else raw
+
+
+def full_budget_turnover(previous, target, *, action=None):
+    """D4 arithmetic for complete books. Missing funding or state stays unknown."""
+    if previous is None:
+        return None
+    if action == "HOLD":
+        return 0.0
+    if action == "SELL" and not target:
+        target = {"CASH": 1.0}
+    if not (complete_weight_budget(previous) and complete_weight_budget(target)):
+        return None
+    return weight_turnover(previous, target)
+
+
+def transaction_cost_rate(turnover, cost_bps, slippage_bps):
+    if turnover is None:
+        return None
+    return turnover * (cost_bps / 10000.0 + slippage_bps / 10000.0)
 
 
 def write_quality_failure(cfg, kind, error):
@@ -626,9 +696,13 @@ def _apply_friction_eps(
     weights: Dict[str, float],
     prev_weights: Optional[Dict[str, float]],
     p: CalcParams,
+    *,
+    before_normalization: Optional[Dict[str, float]] = None,
 ) -> Dict[str, float]:
-    eps = float(getattr(p, "friction_eps", 0.0) or 0.0)
+    eps = trade_number(p.friction_eps, p.as_of, "friction_eps")
     if eps <= 0.0 or not prev_weights:
+        if before_normalization is not None:
+            before_normalization.update(weights)
         return dict(weights)
 
     merged: Dict[str, float] = {}
@@ -640,6 +714,8 @@ def _apply_friction_eps(
         if kept_weight > 0.0:
             merged[ticker] = kept_weight
 
+    if before_normalization is not None:
+        before_normalization.update(merged)
     total = float(sum(merged.values()))
     if total <= 0.0:
         return {}
@@ -946,7 +1022,13 @@ def calculate_portfolio(
 
             weights = kept
 
-    weights = _apply_friction_eps(weights, prev_weights, p)
+    if getattr(p, "dump_weights", False):
+        before_friction = weights
+        after_friction = {}
+        weights = _apply_friction_eps(weights, prev_weights, p, before_normalization=after_friction)
+        scores.attrs["friction_weights"] = (before_friction, after_friction)
+    else:
+        weights = _apply_friction_eps(weights, prev_weights, p)
 
     if getattr(p, "dump_weights", False):
         _dump_weights(weights_raw, weights_after_round, weights, p)
