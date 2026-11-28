@@ -3,6 +3,8 @@ extends = "strategy.toml"
 top_k = 12
 buffer_k = 3
 adjusted = true
+# Nur separates Diagnoseartefakt im BT. Kein Einfluss auf Equity, Positionen oder Trades.
+legacy_exposure_diagnostics = false
 
 score_days = 200
 vol_days   = 63
@@ -59,13 +61,12 @@ weight_round_step  = 0.01        # 0.01 ... Zielgewichte auf 2 %-Punkt runden
 max_turnover_cap = 0.4   # 0.40 ... pro Termin max. 50 % umschichten (weiches Cap)
 min_position_weight = 0.01   # 0.01 .... 1 %-Punkt
 
-# --- Regime & VolTarget ---
-regime_use_filter   = false  # true .....
+# Historische, ignorierte [limits]-Deklarationen.
+# Wirksame BT-Diagnoseparameter stehen am TOML-Root oder kommen per CLI.
+regime_use_filter   = false
 regime_sma_days     = 200
-regime_exposure_low = 0.65     # nur 60% Exposure, wenn Benchmark < SMA200
-
-# Volatility Targeting (optional)
-vol_target_ann      = 0.00   #  0.20 ......
+regime_exposure_low = 0.65
+vol_target_ann      = 0.00
 vol_lookback_days   = 20
 
 # --- Benchmarks ---

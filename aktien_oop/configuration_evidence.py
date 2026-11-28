@@ -10,12 +10,15 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+import math
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, time
 from pathlib import Path
 
 
 def plain(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"nonfinite: {value}"
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, (date, datetime, time)):
@@ -53,7 +56,7 @@ def _rules(kind):
     common = "top_k buffer_k use_equal_weight friction_eps friction_eps_pct weight_round_step max_turnover_cap gap_filter use_sector_limits max_per_sector max_active_names include_cash cash_yield_annual require_above_sma regime_sma_days regime_below_action score_days vol_days".split()
     names = (
         common
-        + "tickers_file sector_meta_file universe_name period adjusted as_of max_lookback_days force_rebalance rebalance_frequency min_price min_volume use_under_sma sma_days cost_bps slippage_bps min_history_days min_position_weight start end frequency rebalance_every_n benchmark benchmark_ticker benchmark2 dual_benchmark regime_exposure_low vol_target_ann vol_lookback_days sector_limits days_win gap_th adv_min_dollars".split()
+        + "tickers_file sector_meta_file universe_name period adjusted as_of max_lookback_days force_rebalance rebalance_frequency min_price min_volume use_under_sma sma_days cost_bps slippage_bps min_history_days min_position_weight start end frequency rebalance_every_n benchmark benchmark_ticker benchmark2 dual_benchmark legacy_exposure_diagnostics regime_exposure_low vol_target_ann vol_lookback_days sector_limits days_win gap_th adv_min_dollars".split()
     )
     rules = {name: [f"cli.{name}", name] for name in names}
     if kind == "BT":
@@ -126,6 +129,8 @@ def _rules(kind):
             "sector_meta",
         ]
         rules["max_turnover_cap"] = ["max_turnover_cap"]
+        for name in ("legacy_exposure_diagnostics", "regime_exposure_low", "vol_target_ann", "vol_lookback_days"):
+            rules[name] = []  # BT diagnostic only; RUN never applies a legacy overlay.
         # Config.from_cli does not assign these declared keys to Config at all.
         for name in "adjusted days_win gap_th adv_min_dollars min_price min_volume use_under_sma sma_days sector_limits friction_eps_pct".split():
             rules[name] = []
@@ -189,7 +194,7 @@ def attach_evidence(cfg, kind, raw, cli, sources):
             for p in paths
             if p.startswith("cli.") and args.get(p[4:]) is not None
         }
-        candidates.update(cli_candidates)
+        candidates.update(plain(cli_candidates))
         selected = None
         for path in paths:
             if path not in candidates or candidates[path] is None:

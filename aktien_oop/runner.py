@@ -472,6 +472,7 @@ class Runner:
                         gate_ticker="^GSPC", gate_adjusted=False,
                         gate_enabled=bool(cfg.require_above_sma),
                         legacy_exposure_active=False, legacy_voltarget_active=False,
+                        legacy_diagnostics_status="not_supported_in_runner",
                         cadence="exchange_interval_end_with_force_override",
                         force_rebalance=cfg.force_rebalance,
                         sizing="equal_initial_weights", turnover_cap_effect="legacy_cost_only")

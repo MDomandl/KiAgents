@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json, sys, platform, getpass, socket
+import logging
+import math
 
 from aktien_oop.universe import (
     load_tickers as load_universe_tickers,
@@ -15,8 +17,9 @@ try:
 except Exception:
     ZoneInfo = None
 from dataclasses import dataclass, asdict, is_dataclass, field
-from .configuration_evidence import attach_evidence, source_record, observe_runtime, evidence_snapshot
+from .configuration_evidence import attach_evidence, source_record, observe_runtime, evidence_snapshot, plain
 from datetime import datetime
+from numbers import Integral, Real
 from pathlib import Path
 from typing import Optional, List, Dict, Tuple, Any
 from aktien_oop.core_calc import CalcParams, calculate_portfolio, _rank_desc_stable
@@ -98,6 +101,7 @@ class BTConfig:
 
     vol_target_ann: Optional[float] = None  # z.B. 0.20 für 20% p.a.; None = aus
     vol_lookback_days: int = 20  # Roll-Fenster (Handelstage) für Sigma
+    legacy_exposure_diagnostics: bool = field(default=False, kw_only=True)
 
     min_position_weight: float = 0.0
     max_active_names: int = 0
@@ -448,25 +452,6 @@ def turnover_buffer(df_sorted: pd.DataFrame, prev: List[str], top_k: int, buffer
     add = [t for t in df_sorted["ticker"].tolist() if t not in keep]
     return keep + add[:max(0, need)]
 
-def inverse_vol_weights(sel: pd.DataFrame) -> pd.Series:
-    v = sel["volatility"].replace([np.inf, 0], np.nan)
-    if v.isna().all():
-        v = pd.Series(1.0, index=sel.index)
-    v = v.fillna(v.median())
-    inv = 1.0 / v
-    w = inv / inv.sum()
-    # WICHTIG: Index = Ticker
-    w.index = sel["ticker"].values
-    return w
-
-def build_weights(sel: pd.DataFrame, use_equal_weight: bool) -> pd.Series:
-    if use_equal_weight:
-        w = pd.Series(1.0 / len(sel), index=sel["ticker"].values)
-    else:
-        w = inverse_vol_weights(sel)
-    return w
-
-
 def calc_drawdown(equity: pd.Series) -> Tuple[float, pd.Timestamp, pd.Timestamp]:
     peak = equity.cummax()
     dd = equity / peak - 1.0
@@ -479,13 +464,13 @@ def calc_drawdown(equity: pd.Series) -> Tuple[float, pd.Timestamp, pd.Timestamp]
 def _apply_exposures(series: pd.Series,
                      regime_on: bool, bm_s: Optional[pd.Series], bm_sma: Optional[pd.Series], regime_low: float,
                      vt_on: bool, vt_exp: Optional[pd.Series]) -> pd.Series:
-    """Wendet Regime- und VolTarget-Exposures (multiplikativ) auf eine Return-Serie an."""
+    """Historical return multiplier for the opt-in diagnostic only."""
     if series.empty:
         return series
     exp = pd.Series(1.0, index=series.index)
     if not (regime_on or vt_on):
         return series
-    if bm_s is None or bm_sma is None:
+    if bm_s is None or (regime_on and bm_sma is None):
         raise DataQualityError([quality_issue("MISSING_LEGACY_EXPOSURE", exp.index[-1], "exposure_benchmark")])
 
     start, end = exp.index[0], exp.index[-1]
@@ -495,8 +480,6 @@ def _apply_exposures(series: pd.Series,
     # A close-to-close return starts at the preceding portfolio valuation close.
     cutoffs = [valuation.session_close(valuation.previous_session(day)) for day in exp.index]
     sessions = [latest_complete_session(reference, cutoff) for cutoff in cutoffs]
-    close = bm_s.reindex(sessions).set_axis(exp.index)
-    sma = bm_sma.reindex(sessions).set_axis(exp.index)
     history = bm_s.attrs.get("required_history")
     if history:
         for session in dict.fromkeys(sessions):
@@ -504,6 +487,8 @@ def _apply_exposures(series: pd.Series,
                             "exposure_benchmark", held={"benchmark"}, calendar_name=venue)
 
     if regime_on:
+        close = bm_s.reindex(sessions).set_axis(exp.index)
+        sma = bm_sma.reindex(sessions).set_axis(exp.index)
         if not (np.isfinite(close).all() and np.isfinite(sma).all() and (close > 0).all() and (sma > 0).all()):
             raise DataQualityError([quality_issue("UNKNOWN_LEGACY_EXPOSURE", end, "exposure_benchmark", field="Close/SMA")])
         sig = close >= sma
@@ -521,16 +506,122 @@ def apply_exposures_and_cash(
     vt_on: bool, vt_exp: Optional[pd.Series],
     cash_weight: float, cash_yield_annual: float
 ) -> pd.Series:
-    """
-    Wendet Regime/VolTarget auf den Aktien-Teil an und addiert den Cash-Ertrag.
-    Gibt eine tägliche Return-Serie des Gesamtportfolios zurück.
-    """
+    """Diagnostic return before costs, including the existing cash contribution."""
     if base_port_rets is None or base_port_rets.empty:
         stock_part = pd.Series(0.0, index=pd.Index([], dtype='object'))
     else:
         stock_part = _apply_exposures(base_port_rets, regime_on, bm_s, bm_sma, regime_low, vt_on, vt_exp)
     cash_part = float(cash_weight) * _cash_daily_return(float(cash_yield_annual))
     return stock_part + cash_part
+
+def _legacy_diagnostic(cfg, start_day, end_day, end_exclusive, periods):
+    """Evaluate the historical overlay after all model decisions and valuations."""
+    payload = dict(kind="legacy_exposure_diagnostic", binding_eligible=False,
+                   return_basis="hypothetical_daily_return_before_costs", status="inactive",
+                   regime_scaling=False, voltarget_scaling=False, diagnostics=[])
+    low = cfg.regime_exposure_low
+    target = cfg.vol_target_ann
+    lookback = cfg.vol_lookback_days
+    sma_days = cfg.regime_sma_days
+
+    def number(value):
+        if not isinstance(value, Real) or isinstance(value, bool):
+            return False
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False
+
+    invalid_fields = []
+    if cfg.legacy_exposure_diagnostics is not True:
+        invalid_fields.append("legacy_exposure_diagnostics")
+    if cfg.require_above_sma and (not number(low) or not 0 <= low <= 1):
+        invalid_fields.append("regime_exposure_low")
+    if cfg.require_above_sma and low != 1 and (
+        not isinstance(sma_days, Integral) or isinstance(sma_days, bool) or sma_days < 1
+    ):
+        invalid_fields.append("regime_sma_days")
+    if target is not None and (not number(target) or target < 0):
+        invalid_fields.append("vol_target_ann")
+    elif target and (not isinstance(lookback, Integral) or isinstance(lookback, bool) or lookback < 2):
+        invalid_fields.append("vol_lookback_days")
+    if invalid_fields:
+        payload.update(status="unavailable", diagnostics=[
+            quality_issue("INVALID_LEGACY_DIAGNOSTIC_PARAMETER", end_day, "legacy_exposure_diagnostic", field=field)
+            for field in invalid_fields
+        ])
+        return payload
+
+    regime_on = cfg.require_above_sma and low != 1
+    vol_on = target is not None and target > 0
+    payload.update(regime_scaling=bool(regime_on), voltarget_scaling=bool(vol_on))
+    if not (regime_on or vol_on) or not any(held for _, held, _ in periods):
+        return payload
+
+    ticker = cfg.benchmark_ticker
+    if ticker is None or (isinstance(ticker, str) and not ticker.strip()):
+        ticker = "SXR8.DE"
+    if not isinstance(ticker, str):
+        payload.update(status="unavailable", diagnostics=[quality_issue(
+            "INVALID_LEGACY_DIAGNOSTIC_PARAMETER", end_day, "legacy_exposure_diagnostic", field="benchmark_ticker"
+        )])
+        return payload
+    calendar_name = {"SXR8.DE": "XETR", "SPY": "XNYS", "^GSPC": "XNYS"}.get(ticker)
+    payload.update(benchmark_ticker=ticker, benchmark_calendar=calendar_name,
+                   regime_exposure_low=float(low) if regime_on else None,
+                   regime_sma_days=int(sma_days) if regime_on else None,
+                   vol_target_ann=float(target) if vol_on else None,
+                   vol_lookback_days=int(lookback) if vol_on else None)
+    try:
+        if calendar_name is None:
+            raise DataQualityError([quality_issue("UNSUPPORTED_EXPOSURE_CALENDAR", end_day,
+                                                  ticker, field="calendar")])
+        required = max(int(sma_days) if regime_on else 0, int(lookback) + 1 if vol_on else 0)
+        try:
+            start = (start_day - pd.Timedelta(days=max(800, 2 * required))).date().isoformat()
+        except (OverflowError, pd.errors.OutOfBoundsDatetime, pd.errors.OutOfBoundsTimedelta) as error:
+            raise DataQualityError([quality_issue("UNREPRESENTABLE_LEGACY_HISTORY", end_day,
+                "exposure_benchmark", field="lookback", required_history=required)]) from error
+        frame = download_close([ticker], start, end_exclusive, data_kind="benchmark", benchmark_symbol=ticker)
+        if frame.empty:
+            raise DataQualityError([quality_issue("MISSING_LEGACY_EXPOSURE", end_day, "exposure_benchmark")])
+        frame = _normalize_price_columns(frame)
+        frame = validate_price_index(prices_through(frame, end_day), end_day, "exposure_benchmark")
+        if ticker not in frame:
+            raise DataQualityError([quality_issue("MISSING_LEGACY_EXPOSURE", end_day, "exposure_benchmark",
+                                                  ticker=ticker)])
+        calendar = trading_calendar(calendar_name, frame.index[0], end_day, "exposure_benchmark")
+        benchmark = frame.loc[frame.index.isin(calendar.sessions), ticker].infer_objects()
+        if not pd.api.types.is_numeric_dtype(benchmark) or pd.api.types.is_bool_dtype(benchmark):
+            raise DataQualityError([quality_issue("NONNUMERIC_PRICE", end_day, "exposure_benchmark", ticker=ticker)])
+        benchmark.attrs.update(required_history=required, calendar=calendar_name)
+        sma = benchmark.rolling(int(sma_days)).mean() if regime_on else None
+        vol_scale = None
+        if vol_on:
+            returns = benchmark.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
+            target_daily = float(target) / np.sqrt(TRADING_DAYS)
+            vol_scale = (target_daily / returns.rolling(int(lookback)).std()).clip(upper=1.0)
+        diagnostic_returns = pd.concat([
+            apply_exposures_and_cash(base, regime_on and held, benchmark, sma, low,
+                                     vol_on and held, vol_scale, cash, cfg.cash_yield_annual)
+            for base, held, cash in periods
+        ])
+        if not np.isfinite(diagnostic_returns).all():
+            raise DataQualityError([quality_issue("NONFINITE_LEGACY_RETURN", end_day, "legacy_exposure_diagnostic",
+                                                  field="return")])
+    except DataQualityError as error:
+        payload.update(status="unavailable", diagnostics=error.diagnostics)
+    except OSError as error:
+        payload.update(status="unavailable", diagnostics=[
+            quality_issue("LEGACY_DIAGNOSTIC_INPUT_IO", end_day, "exposure_benchmark", detail=str(error))
+        ])
+    else:
+        payload.update(status="available", daily_returns=[
+            {"date": str(day.date()), "hypothetical_return_before_costs": float(value)}
+            for day, value in diagnostic_returns.items()
+        ])
+    return payload
+
 
 def _period_to_days(period) -> int:
     """'800d'/'252' → int Tage (robust)."""
@@ -577,7 +668,15 @@ class Backtester:
         observe_runtime(self.cfg, "BT", core_invoked=False, core_params_constructed=False,
                         decision=None, decision_confirmed=False, data_quality_status="pending", data_quality=[],
                         execution_status=None, signal_as_of=None, decision_time=None,
-                        execution_date=None, execution_time=None)
+                        execution_date=None, execution_time=None,
+                        legacy_exposure_active=False, legacy_voltarget_active=False,
+                        equity_uses_legacy_scaling=False,
+                        legacy_exposure_diagnostics=self.cfg.legacy_exposure_diagnostics,
+                        legacy_diagnostics_status=(
+                            "disabled" if self.cfg.legacy_exposure_diagnostics is False else "not_run"
+                        ), legacy_diagnostics_file=None, legacy_diagnostics_issues=[],
+                        legacy_exposure_factor=self.cfg.regime_exposure_low,
+                        vol_target_ann=self.cfg.vol_target_ann, vol_lookback_days=self.cfg.vol_lookback_days)
         try:
             return self._run_validated()
         except DataQualityError as error:
@@ -706,40 +805,6 @@ class Backtester:
         if px.empty:
             raise DataQualityError([quality_issue("EMPTY_PRICES", end_day, "backtest_prices")])
 
-        # --- Regime-Filter vorbereiten (optional) ---
-        regime_on = bool(getattr(self.cfg, "require_above_sma", False))
-        bm_s = None
-        bm_sma = None
-        if regime_on:
-            bm_tk = self.cfg.benchmark_ticker or "SXR8.DE"
-            exposure_calendar = {"SXR8.DE":"XETR", "SPY":"XNYS", "^GSPC":"XNYS"}.get(bm_tk)
-            if exposure_calendar is None:
-                raise DataQualityError([quality_issue("UNSUPPORTED_EXPOSURE_CALENDAR", self.cfg.end,
-                    bm_tk, field="calendar")])
-            exposure_start = (start_day - pd.Timedelta(days=max(800, 2 * int(self.cfg.regime_sma_days),
-                                                               2 * int(self.cfg.vol_lookback_days)))).date().isoformat()
-            bm_px = download_close([bm_tk], exposure_start, end_exclusive, verbose=False,
-                                   data_kind="benchmark", benchmark_symbol=bm_tk)
-            bm_px = _normalize_price_columns(bm_px)
-            if not bm_px.empty:
-                bm_px = validate_price_index(prices_through(bm_px, end_day), end_day, "exposure_benchmark")
-                benchmark_calendar = trading_calendar(exposure_calendar, bm_px.index[0], end_day, "exposure_benchmark")
-                s = bm_px.loc[bm_px.index.isin(benchmark_calendar.sessions), bm_px.columns[0]].copy()
-                # Zeitbasiertes Rolling: letzte N Kalendertage
-                N = int(self.cfg.regime_sma_days)
-                sma = s.rolling(window=N).mean()
-                s.attrs["required_history"] = max(N, self.cfg.vol_lookback_days + 1) if self.cfg.vol_target_ann else N
-                s.attrs["calendar"] = exposure_calendar
-                bm_s, bm_sma = s, sma
-
-        vt_on = bool(getattr(self.cfg, "vol_target_ann", None))
-        vt_exp = None
-        if vt_on and bm_s is not None:
-            bm_ret = bm_s.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
-            roll = bm_ret.rolling(self.cfg.vol_lookback_days).std()
-            target_daily = float(self.cfg.vol_target_ann) / np.sqrt(TRADING_DAYS)
-            vt_exp = (target_daily / roll).clip(upper=1.0)  # nur runterregeln, nie hebeln
-
         # 2) Rebalance-Termine
         rdates = rebal_dates(px, start_day, end_day, self.cfg.frequency)
         if not rdates:
@@ -753,6 +818,7 @@ class Backtester:
         summ_path = Path(str(out_prefix) + "_summary.txt")
 
         equity_rows: List[Dict[str, Any]] = []
+        legacy_periods = []
         positions_log: List[pd.DataFrame] = []
         trades_log: List[Dict[str, Any]] = []
 
@@ -832,10 +898,10 @@ class Backtester:
                 base_returns = returns.dot(cur_weights.reindex(held))
             else:
                 base_returns = pd.Series(0.0, index=days[1:])
-            portfolio_returns = apply_exposures_and_cash(
-                base_returns, regime_on and bool(held), bm_s, bm_sma, self.cfg.regime_exposure_low,
-                vt_on and bool(held), vt_exp, float(cur_weights.get("CASH", 0.0)), self.cfg.cash_yield_annual,
-            )
+            cash_weight = float(cur_weights.get("CASH", 0.0))
+            portfolio_returns = base_returns + cash_weight * _cash_daily_return(self.cfg.cash_yield_annual)
+            if self.cfg.legacy_exposure_diagnostics is True:
+                legacy_periods.append((base_returns, bool(held), cash_weight))
             for date, value in portfolio_returns.items():
                 equity_val *= 1.0 + float(value)
                 equity_rows.append({"date": date, "equity": equity_val})
@@ -924,11 +990,6 @@ class Backtester:
             observe_runtime(self.cfg, "BT", cp,
                             gate_ticker="^GSPC", gate_adjusted=False,
                             gate_enabled=bool(self.cfg.require_above_sma),
-                            legacy_exposure_active=bool(regime_on),
-                            legacy_exposure_factor=self.cfg.regime_exposure_low,
-                            legacy_voltarget_requested=bool(vt_on),
-                            legacy_voltarget_active=bool(vt_on and vt_exp is not None),
-                            exposure_ticker=(self.cfg.benchmark_ticker or "SXR8.DE") if regime_on else None,
                             benchmark=self.cfg.benchmark,
                             frequency=self.cfg.frequency,
                             cost_bps=self.cfg.cost_bps, slippage_bps=self.cfg.slippage_bps,
@@ -1248,139 +1309,97 @@ class Backtester:
         _to_csv_with_runid(trd_path, pd.DataFrame(trades_log, columns=trade_columns),
                            index=False, run_id=getattr(self, "_run_id", None))
 
-        # Einmalige Benchmark-Helferfunktion (außerhalb der Schleife)
-        def _bench_metrics(ticker: str, eq_series: pd.Series):
-            """
-            Lädt Benchmark-Schlusskurse für 'ticker' im Zeitfenster von eq_series,
-            normiert auf 1.0 am Start und liefert Series + Kennzahlen zurück.
-            Robust ggü. download_close-Varianten (Series/DataFrame/MultiIndex/Dict/Tuple).
-            """
-            # 1) Fenster
-            start_dt = pd.Timestamp(eq_series.index.min()).normalize()
-            end_dt   = pd.Timestamp(eq_series.index.max()).normalize()
-            start_s, end_s = str(start_dt.date()), str(end_dt.date())
-
-            # 2) Download immer als Liste aufrufen (sonst wird "SPY" zu ["S","P","Y"])
-            bm_px = download_close([ticker], start=start_s, end=end_s, data_kind="benchmark", benchmark_symbol=ticker)
-
-            # 3) Rückgabe-Typen entpacken
-            if isinstance(bm_px, tuple) and len(bm_px) >= 1:
-                bm_px = bm_px[0]
-            if isinstance(bm_px, dict):
-                bm_px = bm_px.get(ticker, list(bm_px.values())[0])
-
-            # 4) Auf Series normalisieren (Close/Adj Close wählen)
-            if isinstance(bm_px, pd.DataFrame):
-                df = bm_px
-                # MultiIndex-Columns abwickeln
-                if isinstance(df.columns, pd.MultiIndex):
-                    s = None
-                    try:
-                        if 'Close' in df.columns.get_level_values(0):
-                            close_block = df.xs('Close', axis=1, level=0)
-                            s = close_block[ticker] if ticker in getattr(close_block, "columns", []) else close_block.iloc[:, 0]
-                    except Exception:
-                        pass
-                    if s is None:
-                        try:
-                            if 'Adj Close' in df.columns.get_level_values(0):
-                                adj_block = df.xs('Adj Close', axis=1, level=0)
-                                s = adj_block[ticker] if ticker in getattr(adj_block, "columns", []) else adj_block.iloc[:, 0]
-                        except Exception:
-                            pass
-                    bm_s = s if isinstance(s, pd.Series) else df.iloc[:, 0]
-                else:
-                    # Single-Level: prefer Adj Close/Close heuristisch
-                    cols = list(df.columns)
-                    pick = None
-                    for cand in ["Adj Close", "Close", ticker]:
-                        if cand in cols:
-                            pick = cand; break
-                    bm_s = df[pick] if pick in cols else df.iloc[:, 0]
+        if self.cfg.legacy_exposure_diagnostics is not False:
+            diagnostic = _legacy_diagnostic(self.cfg, start_day, end_day, end_exclusive, legacy_periods)
+            diagnostic_path = Path(str(out_prefix) + "_legacy_exposure_diagnostic.json")
+            diagnostic["run_id"] = getattr(self, "_run_id", None)
+            try:
+                diagnostic_path.write_text(json.dumps(diagnostic, indent=2, allow_nan=False), encoding="utf-8")
+            except OSError as error:
+                logging.warning("BT legacy diagnostic could not be written: %s", error)
+                observe_runtime(self.cfg, "BT", legacy_diagnostics_status="write_failed",
+                                legacy_diagnostics_issues=[quality_issue(
+                                    "LEGACY_DIAGNOSTIC_OUTPUT_IO", end_day, "legacy_exposure_diagnostic")])
             else:
-                bm_s = pd.Series(bm_px)
+                observe_runtime(self.cfg, "BT", legacy_diagnostics_status=diagnostic["status"],
+                                legacy_diagnostics_file=str(diagnostic_path),
+                                legacy_diagnostics_issues=diagnostic["diagnostics"])
 
-            bm_s.index = pd.to_datetime(bm_s.index).tz_localize(None)
-            bm_s = bm_s.sort_index().dropna()
-            # Auf eq-Fenster trimmen
-            bm_loc = bm_s.reindex(eq_series.index).ffill().dropna()
-            if bm_loc.empty:
-                return {"series": pd.Series([], dtype=float), "total": None, "cagr": None, "vol": None, "sharpe": None}
+        def _bench_metrics(ticker: str, eq_series: pd.Series):
+            """Optional performance comparison, separate from valuation and legacy inputs."""
+            start = str(eq_series.index.min().date())
+            end = str(eq_series.index.max().date())
+            unavailable = {"series": pd.Series([], dtype=float), "total": None, "cagr": None,
+                           "vol": None, "sharpe": None, "alpha": None, "corr": None, "rel_vol": None}
+            if not isinstance(ticker, str) or not ticker.strip():
+                return unavailable
+            try:
+                frame = download_close([ticker], start=start, end=end,
+                                       data_kind="benchmark", benchmark_symbol=ticker)
+                frame = validate_price_index(frame, end, "comparison_benchmark")
+            except (DataQualityError, OSError):
+                return unavailable
+            if ticker not in frame:
+                return unavailable
+            # Missing benchmark sessions can be carried forward for the comparison.
+            # An invalid quoted price does not represent a usable observation.
+            series = pd.to_numeric(frame[ticker], errors="coerce")
+            if (frame[ticker].notna() & (~np.isfinite(series) | (series <= 0))).any():
+                return unavailable
+            quotes = series.reindex(eq_series.index)
+            if pd.isna(quotes.iloc[0]) or quotes.count() < 2:
+                return unavailable
+            close = quotes.ffill()
+            benchmark_eq = close / close.iloc[0]
+            benchmark_returns = benchmark_eq.pct_change().fillna(0.0)
+            benchmark_cagr = float(benchmark_eq.iloc[-1] ** (DAYS_PER_YEAR / days) - 1.0)
+            vol = float(benchmark_returns.std() * np.sqrt(TRADING_DAYS))
+            return {"series": benchmark_eq, "total": float(benchmark_eq.iloc[-1] - 1.0),
+                    "cagr": benchmark_cagr, "vol": vol,
+                    "sharpe": float(benchmark_returns.mean() * TRADING_DAYS / (vol + EPS)),
+                    "alpha": cagr - benchmark_cagr,
+                    "corr": float(np.corrcoef(port_rets, benchmark_returns)[0, 1]),
+                    "rel_vol": float(port_rets.std() / (benchmark_returns.std() + EPS))}
 
-            bm_eq_loc = (bm_loc / float(bm_loc.iloc[0])).astype(float)
-            bm_rets   = bm_eq_loc.pct_change().fillna(0.0)
-            bm_total  = float(bm_eq_loc.iloc[-1] - 1.0)
-            dt_days   = max(1, (bm_eq_loc.index[-1] - bm_eq_loc.index[0]).days)
-            bm_cagr   = float(bm_eq_loc.iloc[-1] ** (DAYS_PER_YEAR / dt_days) - 1.0)
-            bm_vol_ann= float(bm_rets.std() * np.sqrt(TRADING_DAYS))
-            bm_sharpe = float((bm_rets.mean() * TRADING_DAYS) / (bm_vol_ann + EPS))
-            return {"series": bm_eq_loc, "total": bm_total, "cagr": bm_cagr, "vol": bm_vol_ann, "sharpe": bm_sharpe}
-
-        # Benchmark 1 (obligatorisch)
-        bm_ticker = str(getattr(self.cfg, "benchmark", getattr(self.cfg, "benchmark_ticker", "SXR8.DE")))
+        bm_ticker = self.cfg.benchmark
         bm1 = _bench_metrics(bm_ticker, eq)
-        bm_eq = bm1["series"].rename("BM1_" + bm_ticker)
-
-        # Alpha/Rel.Vol/Corr gegen BM1
-        bm1_rets = bm1["series"].pct_change().fillna(0.0)
-        corr   = float(np.corrcoef(port_rets, bm1_rets)[0, 1])
-        rel_vol = float(port_rets.std() / (bm1_rets.std() + EPS))
-        alpha = float(cagr - bm1["cagr"])
-
-        # Benchmark CSV schreiben
+        bm_eq = bm1["series"].rename(f"BM1_{bm_ticker}" if isinstance(bm_ticker, str) else "BM1_unavailable")
         bm_path = Path(str(out_prefix) + "_benchmark.csv")
-        bm_df_legacy = pd.concat([eq, bm_eq], axis=1)
-        _to_csv_with_runid(bm_path, bm_df_legacy, index=True, run_id=getattr(self, "_run_id", None))
+        _to_csv_with_runid(bm_path, pd.concat([eq, bm_eq], axis=1), index=True,
+                           run_id=getattr(self, "_run_id", None))
 
         # Optionaler BM2
         bm2_label = str(getattr(self.cfg, "benchmark2", "") or "").strip()
         bm2_enabled = bool(bm2_label) or bool(getattr(self.cfg, "dual_benchmark", False))
         self._dbg(f"[BM] dual_benchmark={getattr(self.cfg,'dual_benchmark',False)} bm1={bm_ticker} bm2='{bm2_label}' -> bm2_enabled={bm2_enabled}")
 
-        bm2_total = bm2_cagr = bm2_vol_ann = bm2_sharpe = alpha2 = corr2 = rel_vol2 = None
-        if bm2_enabled and bm2_label:
-            bm2 = _bench_metrics(bm2_label, eq)
-            bm2_rets = bm2["series"].pct_change().fillna(0.0)
-            corr2   = float(np.corrcoef(port_rets, bm2_rets)[0, 1])
-            rel_vol2 = float(port_rets.std() / (bm2_rets.std() + EPS))
-            alpha2 = float(cagr - bm2["cagr"])
-            bm2_total, bm2_cagr, bm2_vol_ann, bm2_sharpe = bm2["total"], bm2["cagr"], bm2["vol"], bm2["sharpe"]
+        bm2 = _bench_metrics(bm2_label, eq) if bm2_enabled and bm2_label else None
 
-        # Einmalige Prints
-        print(f"Portfolio Total Ret: {total_return:7.2%} | Port CAGR: {cagr:7.2%}")
-        print(f"Benchmark:     {bm_ticker}")
-        print(f"BM Total Ret:   {bm1['total']:7.2%}   |  BM CAGR:  {bm1['cagr']:7.2%}")
-        print(f"BM Volatility:  {bm1['vol']:6.2%} |  BM Sharpe(0%):  {bm1['sharpe']:4.2f}")
-        print(f"Alpha (ann.):   {alpha:7.2%}     |  Corr(EQ,BM):  {corr:4.2f}")
-        print(f"Rel. Vol (Port/BM):  {rel_vol:4.2f}x")
-        if bm2_enabled and bm2_label and bm2_total is not None:
-            print(f"Benchmark 2:   {bm2_label}")
-            print(f"BM2 Total Ret:  {bm2_total:7.2%}   |  BM2 CAGR:  {bm2_cagr:7.2%}")
-            print(f"BM2 Volatility: {bm2_vol_ann:6.2%} |  BM2 Sharpe(0%):  {bm2_sharpe:4.2f}")
-            print(f"BM2 Alpha (ann.): {alpha2:7.2%}     |  Corr(EQ,BM2):  {corr2:4.2f}")
-            print(f"BM2 Rel. Vol (Port/BM2):  {rel_vol2:4.2f}x")
+        def _comparison_lines(label, prefix, ticker, metrics):
+            lines = [f"{label}: {ticker}"]
+            if metrics["total"] is None:
+                return lines + ["Comparison unavailable"]
+            relation_prefix = "BM2 " if prefix == "BM2" else ""
+            return lines + [
+                f"{prefix} Total Ret: {metrics['total']:7.2%} | {prefix} CAGR: {metrics['cagr']:7.2%}",
+                f"{prefix} Volatility: {metrics['vol']:6.2%} | {prefix} Sharpe(0%): {metrics['sharpe']:4.2f}",
+                f"{relation_prefix}Alpha (ann.): {metrics['alpha']:7.2%} | Corr(EQ,BM): {metrics['corr']:4.2f}",
+                f"{relation_prefix}Rel. Vol (Port/BM): {metrics['rel_vol']:4.2f}x",
+            ]
 
-        # Summary-Text (neu aufbauen; summary_lines könnte zuvor nicht existiert haben)
+        bm_label = bm_ticker if isinstance(bm_ticker, str) and bm_ticker.strip() else "unavailable"
+        comparison_lines = _comparison_lines("Benchmark", "BM", bm_label, bm1)
+        if bm2 is not None:
+            comparison_lines += _comparison_lines("Benchmark 2", "BM2", bm2_label, bm2)
+        print("\n".join(comparison_lines))
         summary_lines = [
             f"Total Return: {total_return:7.2%}   |  CAGR: {cagr:7.2%}",
             f"Volatility:   {vol_ann:6.2%} |  Sharpe(0%): {sharpe:4.2f}",
             f"Max DD:       {mdd:7.2%}   [{dd_start.date()} -> {dd_end.date()}]",
             f"Avg Turnover: {avg_turnover:6.2%} |  Avg Cost: {avg_cost:6.4f}",
             "",
-            f"Benchmark:     {bm_ticker}",
-            f"BM Total Ret:   {bm1['total']:7.2%}   |  BM CAGR:  {bm1['cagr']:7.2%}",
-            f"BM Volatility:  {bm1['vol']:6.2%} |  BM Sharpe(0%):  {bm1['sharpe']:4.2f}",
-            f"Alpha (ann.):   {alpha:7.2%}     |  Corr(EQ,BM):  {corr:4.2f}",
-            f"Rel. Vol (Port/BM):  {rel_vol:4.2f}x",
+            *comparison_lines,
         ]
-        if bm2_enabled and bm2_label and bm2_total is not None:
-            summary_lines += [
-                f"Benchmark 2:   {bm2_label}",
-                f"BM2 Total Ret:  {bm2_total:7.2%}   |  BM2 CAGR:  {bm2_cagr:7.2%}",
-                f"BM2 Volatility: {bm2_vol_ann:6.2%} |  BM2 Sharpe(0%):  {bm2_sharpe:4.2f}",
-                f"BM2 Alpha (ann.): {alpha2:7.2%}     |  Corr(EQ,BM2):  {corr2:4.2f}",
-                f"BM2 Rel. Vol (Port/BM2):  {rel_vol2:4.2f}x",
-            ]
         summary_lines += [
             f"Equity Curve: {eq_path}",
             f"Positions:    {pos_path}",
@@ -1408,16 +1427,16 @@ class Backtester:
                         "max_drawdown_end": str(dd_end),
                         "avg_turnover": float(avg_turnover),
                         "avg_cost": float(avg_cost),
-                        "bm_total": float(bm1['total']),
-                        "bm_cagr": float(bm1['cagr']),
-                        "bm_volatility": float(bm1['vol']),
-                        "bm_sharpe": float(bm1['sharpe']),
+                        "bm_total": bm1["total"],
+                        "bm_cagr": bm1["cagr"],
+                        "bm_volatility": bm1["vol"],
+                        "bm_sharpe": bm1["sharpe"],
                         **({
-                            "bm2_total": float(bm2_total),
-                            "bm2_cagr": float(bm2_cagr),
-                            "bm2_volatility": float(bm2_vol_ann),
-                            "bm2_sharpe": float(bm2_sharpe)
-                        } if (bm2_enabled and bm2_label and bm2_total is not None) else {})
+                            "bm2_total": bm2["total"],
+                            "bm2_cagr": bm2["cagr"],
+                            "bm2_volatility": bm2["vol"],
+                            "bm2_sharpe": bm2["sharpe"],
+                        } if bm2 is not None else {}),
                     },
                 }
                 p = Path(self._meta_path)
@@ -1430,7 +1449,7 @@ class Backtester:
         # === /POST-LOOP ===
         # Params-Snapshot (einmalig, Post-Loop)
         Path(str(out_prefix) + "_params.json").write_text(
-            json.dumps(vars(self.cfg), indent=2, default=str), encoding="utf-8"
+            json.dumps(plain(vars(self.cfg)), indent=2, default=str), encoding="utf-8"
         )
 
         # Kurze Abschlussmeldung mit Pfaden
@@ -1741,6 +1760,11 @@ def _build_cfg_from_config_and_cli(a: argparse.Namespace) -> BTConfig:
             0.50
         ),
 
+        legacy_exposure_diagnostics=_coalesce(
+            getattr(a, "legacy_exposure_diagnostics", None),
+            cfg_toml.get("legacy_exposure_diagnostics"),
+            False
+        ),
         # Vol-Targeting
         vol_target_ann=_coalesce(
             getattr(a, "vol_target_ann", None),
@@ -1808,7 +1832,9 @@ def parse_args() -> argparse.Namespace:
 
     ap.add_argument("--regime-use-filter", action="store_true")
     ap.add_argument("--regime-sma-days", type=int)
-    ap.add_argument("--regime-exposure-low", type=float)
+    ap.add_argument("--regime-exposure-low", type=float, help="Legacy diagnostic only")
+    ap.add_argument("--legacy-exposure-diagnostics", action=argparse.BooleanOptionalAction, default=None,
+                    help="Write a separate historical scaling diagnostic (backtest only)")
 
     ap.add_argument("--vol-target-ann", type=float)  # None = aus
     ap.add_argument("--vol-lookback-days", type=int)
@@ -1843,7 +1869,7 @@ def main():
         "hostname": socket.gethostname(),
         "user": getpass.getuser(),
         "argv": sys.argv,
-        "cfg": _to_jsonable(cfg),
+        "cfg": plain(_to_jsonable(cfg)),
     }
     _dump_run_meta(meta_path, meta)
     print(f"[META] wrote {meta_path}")
