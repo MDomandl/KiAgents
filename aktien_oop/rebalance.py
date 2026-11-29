@@ -3,19 +3,10 @@ from dataclasses import dataclass
 from typing import Optional, Dict
 
 from .core_calc import DataQualityError, prices_through, quality_issue, validate_price_index
+from .market_data_validation import TRADING_TIMEZONE, TRADING_VENUE, daily_bar_available_at
 import pandas as pd
 import numpy as np
 from .store import PortfolioStore   # relativ, falls du als Paket startest
-
-TRADING_VENUE = "XNYS"
-TRADING_TIMEZONE = "America/New_York"
-
-
-def daily_bar_available_at(session, timezone=TRADING_TIMEZONE):
-    """Use the next local day for daily bars without a final-publication timestamp."""
-    next_day = pd.Timestamp(session).tz_localize(None).normalize() + pd.Timedelta(days=1)
-    return next_day.tz_localize(timezone).tz_convert("UTC")
-
 
 def observation_time(as_of, now):
     """Date-only requests represent the end of that local day, capped by the clock."""

@@ -9,22 +9,10 @@ import logging
 import math
 import numpy as np
 from .config import normalize_ticker
+from .market_data_validation import DataQualityError, quality_issue, trading_calendar
 
 
 WEIGHT_BUDGET_TOLERANCE = 1e-10
-
-
-class DataQualityError(ValueError):
-    """An unconfirmed calculation, never a trading policy or a flat portfolio."""
-
-    def __init__(self, diagnostics):
-        self.diagnostics = sorted(diagnostics, key=lambda d: {"blocking":0,"exclusion":1}.get(d["severity"],2))
-        super().__init__("; ".join(d["code"] for d in self.diagnostics))
-
-
-def quality_issue(code, as_of, source, *, ticker=None, field="Close", severity="blocking", **details):
-    return dict(code=code, severity=severity, ticker=ticker, field=field,
-                as_of=str(as_of)[:10], source=source, **details)
 
 
 def trade_number(value, as_of, field, *, ticker=None):
@@ -140,17 +128,6 @@ def prices_through(frame, as_of):
         days = frame.index.tz_localize(None).normalize()
         return frame.loc[days.isna() | (days <= cutoff)].infer_objects()
     return frame
-
-
-def trading_calendar(name, start, end, source):
-    import exchange_calendars as xcals
-
-    try:
-        return xcals.get_calendar(name, start=pd.Timestamp(start) - pd.Timedelta(days=7),
-                                  end=pd.Timestamp(end) + pd.Timedelta(days=40))
-    except (ValueError, TypeError, OverflowError) as error:
-        raise DataQualityError([quality_issue("UNRESOLVED_CALENDAR", end, source,
-            field="date", calendar=name, detail=str(error))]) from error
 
 
 def session_prices(frame, as_of, source, calendar_name="XNYS"):
