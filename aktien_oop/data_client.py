@@ -260,67 +260,42 @@ class DataClient:
                 raise DataQualityError([quality_issue("AMBIGUOUS_REGIME_CLOSE", as_of, "yfinance:^GSPC")])
             close = close.iloc[:, 0]
 
-        checked, diagnostics = validate_prices(close.to_frame("^GSPC"), ["^GSPC"], as_of,
-            sma_days, "yfinance:^GSPC", held={"^GSPC"})
-        self.regime_diagnostics = diagnostics
-        close = checked["^GSPC"].astype(float)
+        ok, self.regime_diagnostics = regime_above_sma(close.to_frame("^GSPC"), as_of, sma_days, "yfinance:^GSPC")
+        return ok
 
-        sma = close.rolling(sma_days).mean()
-
-        # ---- Scalars erzwingen ----
-        last_close = close.iloc[-1]
-        if isinstance(last_close, pd.Series):
-            last_close = last_close.iloc[0]
-        last_close = float(last_close)
-
-        last_sma = sma.iloc[-1]
-        if isinstance(last_sma, pd.Series):
-            last_sma = last_sma.iloc[0]
-
-        if not np.isfinite(last_sma) or last_sma <= 0:
-            raise DataQualityError([quality_issue("UNDEFINED_REGIME_SMA", as_of, "yfinance:^GSPC", field="SMA")])
-
-        last_sma = float(last_sma)
-
-        return last_close > last_sma
-
-    # NOTE:
-    # This is the single authoritative regime decision logic.
-    # Do NOT duplicate this elsewhere (BT / utils / runner).
     def regime_decision(self, cfg, as_of: str) -> dict:
-        require = bool(getattr(cfg, "require_above_sma", False))
-
-        # Action immer normieren (Default HOLD), damit Caller immer ein Feld hat
-
-        action_below = str(getattr(cfg, "regime_below_action", "HOLD") or "HOLD").upper()
-        if action_below not in ("HOLD", "SELL"):
-            action_below = "HOLD"
-
-        # Wenn Regime nicht aktiv: immer proceed
-        if not require:
-            observe_runtime(cfg, "GATE", gate_enabled=False,
-                            gate_sma_days=None, gate_period=None)
-            return {"ok": True, "reason": "", "action": "PROCEED", "below_action": action_below}
-
-        sma_days = int(getattr(cfg, "regime_sma_days", 200) or 200)
-        period = str(getattr(cfg, "period", "800d") or "800d")
-
-        observe_runtime(cfg, "GATE", gate_enabled=True,
-                        gate_sma_days=sma_days, gate_period=period,
-                        gate_ticker="^GSPC", gate_adjusted=False)
-        ok = self.sp500_above_200dma(as_of=as_of, sma_days=sma_days, period=period)
-        if ok is None:
-            return {"ok": None, "status": "invalid", "reason": "unknown_regime",
-                    "action": "UNCONFIRMED", "below_action": action_below,
-                    "diagnostics": self.regime_diagnostics}
-        if ok:
-            # Hier explizit action setzen, damit Caller nicht raten muss
-            return {"ok": True, "reason": "", "action": "PROCEED", "below_action": action_below,
-                    "diagnostics": getattr(self, "regime_diagnostics", [])}
-
-        # Regime ist aktiv und nicht ok -> below_action anwenden
-        return {"ok": False, "reason": "sp500_below_200dma", "action": action_below, "below_action": action_below,
-                "diagnostics": getattr(self, "regime_diagnostics", [])}
+        return decide_regime(self, cfg, as_of)
 
     def load_prices(self, universe, as_of, period, adjusted=True, *, exact_close=False):
         return self.get_prices(universe, as_of, period, adjusted, exact_close=exact_close)
+
+
+def regime_above_sma(frame, as_of, sma_days, source):
+    checked, diagnostics = validate_prices(frame, ["^GSPC"], as_of, sma_days, source, held={"^GSPC"})
+    close = checked["^GSPC"].astype(float)
+    last_sma = float(close.rolling(sma_days).mean().iloc[-1])
+    if not np.isfinite(last_sma) or last_sma <= 0:
+        raise DataQualityError([quality_issue("UNDEFINED_REGIME_SMA", as_of, source, field="SMA")])
+    return float(close.iloc[-1]) > last_sma, diagnostics
+
+
+def decide_regime(client, cfg, as_of, **observation):
+    action_below = str(getattr(cfg, "regime_below_action", "HOLD") or "HOLD").upper()
+    if action_below not in ("HOLD", "SELL"):
+        action_below = "HOLD"
+    if not getattr(cfg, "require_above_sma", False):
+        observe_runtime(cfg, "GATE", gate_enabled=False, gate_sma_days=None, gate_period=None)
+        return {"ok": True, "reason": "", "action": "PROCEED", "below_action": action_below}
+
+    sma_days = int(getattr(cfg, "regime_sma_days", 200) or 200)
+    period = str(getattr(cfg, "period", "800d") or "800d")
+    observe_runtime(cfg, "GATE", gate_enabled=True, gate_sma_days=sma_days, gate_period=period,
+                    gate_ticker="^GSPC", gate_adjusted=False)
+    ok = client.sp500_above_200dma(as_of=as_of, sma_days=sma_days, period=period, **observation)
+    diagnostics = getattr(client, "regime_diagnostics", [])
+    if ok is None:
+        return {"ok": None, "status": "invalid", "reason": "unknown_regime",
+                "action": "UNCONFIRMED", "below_action": action_below, "diagnostics": diagnostics}
+    return {"ok": ok, "reason": "" if ok else "sp500_below_200dma",
+            "action": "PROCEED" if ok else action_below, "below_action": action_below,
+            "diagnostics": diagnostics}

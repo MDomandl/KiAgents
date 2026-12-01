@@ -3,6 +3,7 @@ from pathlib import Path
 import argparse
 from .config import Config, PKG_ROOT
 from .runner import Runner
+from .offline_prices import offline_requested
 from types import SimpleNamespace
 from .universe import load_tickers, load_meta, universe_hash
 
@@ -39,6 +40,9 @@ def parse_args():
 
 def main():
     cfg = Config.from_cli()
+    if offline_requested(cfg):
+        Runner(cfg).run()
+        return
     # Universe auflösen und anhängen
     tickers_file, meta_file = _resolve_universe_paths(cfg)
     tickers = load_tickers(str(tickers_file))

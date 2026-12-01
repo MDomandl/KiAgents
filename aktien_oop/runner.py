@@ -23,6 +23,7 @@ from dataclasses import asdict
 from .config import Config, normalize_ticker, setup_logging
 from .configuration_evidence import observe_runtime, evidence_snapshot
 from .data_client import DataClient
+from .offline_prices import OfflinePrices, offline_requested
 from .engine import SignalEngine
 from .store import PortfolioStore, PositionSnapshot
 from .rebalance import (
@@ -92,8 +93,9 @@ def _write_runner_friction_debug(
     final_weights: dict[str, float],
     friction_eps: float,
     friction_weights: tuple[dict[str, float], dict[str, float]] | None = None,
+    dump_directory: Path | None = None,
 ) -> None:
-    dump_path = Path("aktien_oop/dumps") / f"weights_RUN_{as_of_str}.csv"
+    dump_path = (dump_directory or Path("aktien_oop/dumps")) / f"weights_RUN_{as_of_str}.csv"
 
     target_weights: dict[str, float] = {}
     after_friction_weights: dict[str, float] = {}
@@ -186,20 +188,27 @@ class RunCfgNormalized:
     max_lookback_days: int | None
 
 class Runner:
+    offline: OfflinePrices | None = None
+
     def __init__(self, cfg: Config):
         self.cfg = cfg
+        self.offline = OfflinePrices(cfg, "RUN") if offline_requested(cfg) else None
         universe = getattr(cfg, "universe", None)
         self.universe_name = str(getattr(universe, "name", "sp500") or "sp500")
         self.universe_file = Path(getattr(universe, "tickers_file", cfg.tickers_file))
         self.universe_meta_file = Path(getattr(universe, "meta_file", cfg.sector_meta_file))
         object.__setattr__(self.cfg, "tickers_file", self.universe_file)
         object.__setattr__(self.cfg, "sector_meta_file", self.universe_meta_file)
-        self.data = DataClient(cfg)
+        self.data = self.offline if self.offline else DataClient(cfg)
         self.engine = SignalEngine(cfg, self.data)
-        self.store = PortfolioStore(cfg.save_dir)
-        self.rebalancer = Rebalancer(self.store, cfg.top_k, cfg.buffer_k, cfg.force_rebalance)
+        if not self.offline:
+            self._open_store(cfg.save_dir)
         # Eindeutige ID pro Runner-Lauf (für Dateinamen)
         self.run_id = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
+
+    def _open_store(self, directory):
+        self.store = PortfolioStore(directory)
+        self.rebalancer = Rebalancer(self.store, self.cfg.top_k, self.cfg.buffer_k, self.cfg.force_rebalance)
 
     # ---------------------------
     # Helpers
@@ -303,6 +312,8 @@ class Runner:
 
     def load_tickers(self) -> List[str]:
         """Liest das Universum aus Datei und normalisiert Yahoo-kompatibel."""
+        if self.offline:
+            return list(self.offline.package.universe)
         try:
             raw = load_universe_tickers(str(self.universe_file))
             validate_trading_symbols(raw, getattr(self.cfg, "as_of", None))
@@ -318,6 +329,8 @@ class Runner:
 
     def _load_sector_map(self) -> Dict[str, str]:
         """Lädt Ticker→Sektor aus cfg.sector_meta_file (falls vorhanden)."""
+        if self.offline:
+            return dict(self.offline.package.sectors)
         try:
             df = pd.read_csv(self.universe_meta_file)
             if "ticker" not in df.columns or "sector" not in df.columns:
@@ -476,6 +489,7 @@ class Runner:
             dump_selection=bool(getattr(cfg, "dump_selection", False)),
             dump_weights=bool(getattr(cfg, "dump_weights", False) or getattr(cfg, "dump_friction_debug", False)),
             dump_tag="RUN",
+            dump_directory=Path(cfg.save_dir) / "dumps" if self.offline else None,
         )
 
         observe_runtime(cfg, "RUN", params,
@@ -498,10 +512,26 @@ class Runner:
                         signal_as_of=None, signal_forced=None, decision_time=None, execution_date=None, execution_time=None,
                         turnover_d4=None, cost_d4_estimate=None, cost_booked=None)
         try:
-            return self._run_validated()
+            if self.offline:
+                self.offline.open()
+                self.universe_name = "datastore_v1"
+                self.universe_file = self.offline.universe_file
+                self.universe_meta_file = self.offline.sector_file
+                self._open_store(self.offline.state_dir)
+            result = self._run_validated()
         except DataQualityError as error:
-            write_quality_failure(self.cfg, "RUN", error)
+            if self.offline:
+                self.offline.finish("blocked", error)
+            if not self.offline or self.offline.output_ready:
+                write_quality_failure(self.cfg, "RUN", error)
             raise
+        except Exception as error:
+            if self.offline:
+                self.offline.finish("blocked", error)
+            raise
+        if self.offline:
+            self.offline.finish("verified")
+        return result
 
     def _run_validated(self) -> None:
 
@@ -528,7 +558,8 @@ class Runner:
             signal_day = scheduled_signal_days(calendar, day - pd.Timedelta(days=45), last_complete,
                                                norm["rebalance"])[-1]
         # A later invocation can observe an older outstanding execution, at its original close.
-        pending_files = [] if later_as_of else sorted(Path(cfg.save_dir).glob("RUN_timing_pending_*.json"))
+        state_dir = self.offline.state_dir if self.offline else cfg.save_dir
+        pending_files = [] if later_as_of else sorted(Path(state_dir).glob("RUN_timing_pending_*.json"))
         for pending in pending_files:
             pending_day = pd.Timestamp(pending.stem.removeprefix("RUN_timing_pending_"))
             if pending_day > last_complete:
@@ -542,10 +573,17 @@ class Runner:
         event = rebalance_time(calendar, signal_day)
         ready = execution_cutoff >= daily_bar_available_at(event.execution_date, calendar.tz)
         as_of_str = signal_day.date().isoformat()
-        pending_file = cfg.save_dir / f"RUN_timing_pending_{as_of_str}.json"
+        pending_file = state_dir / f"RUN_timing_pending_{as_of_str}.json"
         proposal = json.loads(pending_file.read_text(encoding="utf-8")) if pending_file.exists() else None
+        if self.offline and proposal is not None and proposal.get("dataset_id") != self.offline.package.dataset_id:
+            raise DataQualityError([quality_issue("PACKAGE_PENDING_DATASET_MISMATCH", as_of_str,
+                                                   "rebalance", field="dataset_id")])
         signal_forced = proposal["forced"] if proposal is not None else forced
         timing = dict(event.evidence("awaiting_validation" if ready else "pending"), signal_forced=signal_forced)
+        if self.offline:
+            timing["execution_available_at"] = self.offline.execution_boundary(event, calendar)
+            self.offline.evidence["events"].append(timing)
+            self.offline.require_strategy_range(signal_day, event.execution_date if ready else signal_day, cfg.adjusted)
         observe_runtime(cfg, "RUN", **timing, requested_as_of=requested, execution_as_of=later_as_of,
                         execution_observed_through=execution_cutoff.isoformat(), force_rebalance=forced)
 
@@ -568,6 +606,7 @@ class Runner:
             if last_signal is None and not signal_forced:
                 last_signal = last_snapshot.as_of
             if last_signal is not None and cadence_period(last_signal, norm["rebalance"]) == cadence_period(signal_day, norm["rebalance"]):
+                timing["execution_status"] = "already_confirmed"
                 observe_runtime(cfg, "RUN", execution_status="already_confirmed")
                 logging.info("Signalintervall %s bereits bestätigt.", cadence_period(signal_day, norm["rebalance"]))
                 self._print_existing_positions(last_snapshot)
@@ -619,13 +658,15 @@ class Runner:
             f"meta={self.universe_meta_file}"
         )
 
-        decision = self.data.regime_decision(self.cfg, as_of_str)
+        decision = (self.offline.regime_decision(self.cfg, as_of_str, observed_at=event.decision_time)
+                    if self.offline else self.data.regime_decision(self.cfg, as_of_str))
         observe_runtime(self.cfg, "RUN", decision=decision)
         action = require_confirmed_regime(decision, as_of_str)
 
         # === Core-Calc Callbacks ===
         def _get_prices(universe, as_of, period, adjusted):
-            frame = self.data.load_prices(universe, as_of, period, adjusted)
+            frame = (self.offline.load_prices(universe, as_of, period, adjusted, observed_at=event.decision_time)
+                     if self.offline else self.data.load_prices(universe, as_of, period, adjusted))
             return prices_through(frame, as_of)
 
         def _get_sectors(universe):
@@ -646,7 +687,7 @@ class Runner:
         # --- 2) CalcParams aus norm bauen ---
         params = self._build_params(norm)
 
-        debug_dir = Path("aktien_oop/debug")
+        debug_dir = Path(cfg.save_dir) / "debug" if self.offline else Path("aktien_oop/debug")
         debug_dir.mkdir(exist_ok=True, parents=True)
 
         cp_path = debug_dir / f"RUN_CalcParams_{as_of_str}.json"
@@ -721,24 +762,27 @@ class Runner:
                     "rebalance", field="target_weights", execution_date=timing["execution_date"])])
         if not ready:
             if proposal is None:
-                write_pending_timing(self.cfg.save_dir, "RUN", event, weights, regime=decision, forced=forced,
-                                     old_weights=old_w, frequency=norm["rebalance"])
+                evidence = {"dataset_id": self.offline.package.dataset_id,
+                            "configuration_evidence": evidence_snapshot(cfg),
+                            "execution_available_at": timing["execution_available_at"]} if self.offline else {}
+                write_pending_timing(state_dir, "RUN", event, weights, regime=decision, forced=forced,
+                                     old_weights=old_w, frequency=norm["rebalance"], **evidence)
             logging.info("Signal %s ermittelt, Ausführung am %s ausstehend.", as_of_str, timing["execution_date"])
             return
 
         names = sorted({ticker for book in (old_w, weights) for ticker, weight in book.items()
                         if ticker != "CASH" and weight > 0})
+        execution_observation = {"observed_at": execution_cutoff} if self.offline else {}
         execution_prices = self.data.load_prices(names, timing["execution_date"], "1d", params.adjusted,
-                                                 exact_close=True) if names else None
+                                                 exact_close=True, **execution_observation) if names else None
         validate_execution_prices(execution_prices, event, old_w, weights)
         turnover_d4 = full_budget_turnover(None if is_first_run else old_w, weights, action=action)
         cost_d4_estimate = transaction_cost_rate(turnover_d4, params.cost_bps, params.slippage_bps)
-        timing = dict(event.evidence("validated_model_close"), signal_forced=signal_forced)
+        timing["execution_status"] = "validated_model_close"
+        if self.offline:
+            self.offline.record()
         observe_runtime(self.cfg, "RUN", **timing, decision_confirmed=True,
                         turnover_d4=turnover_d4, cost_d4_estimate=cost_d4_estimate)
-
-        debug_dir = Path("aktien_oop/debug")
-        debug_dir.mkdir(exist_ok=True, parents=True)
 
         as_of_str = params.as_of  # "YYYY-MM-DD"
         safe_as_of = norm["as_of"]
@@ -766,6 +810,7 @@ class Runner:
                     final_weights={str(k): float(v) for k, v in weights.items()},
                     friction_eps=params.friction_eps,
                     friction_weights=friction_weights,
+                    dump_directory=params.dump_directory,
                 )
 
         logging.debug(

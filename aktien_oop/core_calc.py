@@ -258,6 +258,7 @@ class CalcParams:
     dump_weights: bool = False
     dump_tag: str = ""
     min_history_days: int = 0
+    dump_directory: Path | None = None
 
 # Signaturen für die Injektionsfunktionen
 GetPricesFn  = Callable[[Sequence[str], str, str, bool], pd.DataFrame]
@@ -818,7 +819,7 @@ def _build_selection_dump(scores: pd.Series, keep: pd.Index, names: Sequence[str
 
 
 def _dump_selection(scores: pd.Series, keep: pd.Index, names: Sequence[str], sectors: Dict[str, str], p: CalcParams, prev_holdings: Optional[Iterable[str]] = None) -> None:
-    dump_dir = Path("aktien_oop/dumps")
+    dump_dir = getattr(p, "dump_directory", None) or Path("aktien_oop/dumps")
     dump_dir.mkdir(parents=True, exist_ok=True)
 
     as_of = str(p.as_of)[:10]
@@ -830,7 +831,7 @@ def _dump_selection(scores: pd.Series, keep: pd.Index, names: Sequence[str], sec
 
 
 def _dump_weights(weight_raw: Dict[str, float], weight_after_round: Dict[str, float], weight_final: Dict[str, float], p: CalcParams) -> None:
-    dump_dir = Path("aktien_oop/dumps")
+    dump_dir = getattr(p, "dump_directory", None) or Path("aktien_oop/dumps")
     dump_dir.mkdir(parents=True, exist_ok=True)
 
     as_of = str(p.as_of)[:10]
@@ -947,7 +948,7 @@ def calculate_portfolio(
 
     scores  = compute_scores(prices_eff, p)
     if getattr(p, "dump_scores", False):
-        dump_dir = Path("aktien_oop/dumps")
+        dump_dir = getattr(p, "dump_directory", None) or Path("aktien_oop/dumps")
         dump_dir.mkdir(parents=True, exist_ok=True)
 
         as_of = str(p.as_of)[:10]

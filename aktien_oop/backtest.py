@@ -32,7 +32,9 @@ from .rebalance import (
     observation_time, rebalance_time, scheduled_signal_days, validate_execution_prices,
     validate_trading_symbols, write_pending_timing,
 )
+from .market_data_validation import daily_bar_available_at
 from aktien_oop.data_client import DataClient
+from aktien_oop.offline_prices import OfflinePrices, add_price_package_arguments, offline_requested
 from .config import Config
 
 import numpy as np
@@ -121,6 +123,8 @@ class BTConfig:
 
     verbose: bool = False
     universe_name: str = "sp500"
+    price_package: str | None = None
+    dataset_id: str | None = None
     configuration_evidence: dict | None = field(default=None, repr=False, compare=False)
 
 # ---------------------------------------
@@ -515,7 +519,7 @@ def apply_exposures_and_cash(
     cash_part = float(cash_weight) * _cash_daily_return(float(cash_yield_annual))
     return stock_part + cash_part
 
-def _legacy_diagnostic(cfg, start_day, end_day, end_exclusive, periods):
+def _legacy_diagnostic(cfg, start_day, end_day, end_exclusive, periods, *, offline=None, horizon=None):
     """Evaluate the historical overlay after all model decisions and valuations."""
     payload = dict(kind="legacy_exposure_diagnostic", binding_eligible=False,
                    return_basis="hypothetical_daily_return_before_costs", status="inactive",
@@ -583,7 +587,8 @@ def _legacy_diagnostic(cfg, start_day, end_day, end_exclusive, periods):
         except (OverflowError, pd.errors.OutOfBoundsDatetime, pd.errors.OutOfBoundsTimedelta) as error:
             raise DataQualityError([quality_issue("UNREPRESENTABLE_LEGACY_HISTORY", end_day,
                 "exposure_benchmark", field="lookback", required_history=required)]) from error
-        frame = download_close([ticker], start, end_exclusive, data_kind="benchmark", benchmark_symbol=ticker)
+        frame = (offline.benchmark(ticker, start, end_day, horizon, diagnostic=True) if offline else
+                 download_close([ticker], start, end_exclusive, data_kind="benchmark", benchmark_symbol=ticker))
         if frame.empty:
             raise DataQualityError([quality_issue("MISSING_LEGACY_EXPOSURE", end_day, "exposure_benchmark")])
         frame = _normalize_price_columns(frame)
@@ -640,8 +645,14 @@ def _period_to_days(period) -> int:
 # Backtester
 # ---------------------------------------
 class Backtester:
+    offline: OfflinePrices | None = None
+
     def __init__(self, cfg: BTConfig):
         self.cfg = cfg
+        self.offline = OfflinePrices(cfg, "BT") if offline_requested(cfg) else None
+        if self.offline:
+            self.data = self.offline
+            return
         self.data = DataClient(cfg)
         # -- Universe-Loader: zentral & identisch zum Runner --
         ufile, mfile = _resolve_universe_paths(self.cfg)
@@ -673,10 +684,28 @@ class Backtester:
                         legacy_exposure_factor=self.cfg.regime_exposure_low,
                         vol_target_ann=self.cfg.vol_target_ann, vol_lookback_days=self.cfg.vol_lookback_days)
         try:
-            return self._run_validated()
+            if self.offline:
+                self.offline.open()
+                self.tickers = list(self.offline.package.universe)
+                self.universe_name = "datastore_v1"
+                self.universe_file = str(self.offline.universe_file)
+                self.universe_hash = universe_hash(self.tickers)
+                self.cfg.tickers_file = self.universe_file
+                self.cfg.sector_meta = str(self.offline.sector_file)
+            result = self._run_validated()
         except DataQualityError as error:
-            write_quality_failure(self.cfg, "BT", error)
+            if self.offline:
+                self.offline.finish("blocked", error)
+            if not self.offline or self.offline.output_ready:
+                write_quality_failure(self.cfg, "BT", error)
             raise
+        except Exception as error:
+            if self.offline:
+                self.offline.finish("blocked", error)
+            raise
+        if self.offline:
+            self.offline.finish("verified")
+        return result
 
     def _run_validated(self):
         cost_bps = trade_number(self.cfg.cost_bps, self.cfg.start, "cost_bps")
@@ -765,7 +794,7 @@ class Backtester:
             f"bm1={getattr(self.cfg, 'benchmark', 'SXR8.DE')}  bm2={getattr(self.cfg, 'benchmark2', '')}"
         )
 
-        tickers = load_tickers(self.cfg.tickers_file)
+        tickers = self.tickers if self.offline else load_tickers(self.cfg.tickers_file)
         validate_trading_symbols(tickers, self.cfg.end)
         if self.cfg.verbose:
             print(f"{len(tickers)} Ticker aus Datei '{self.cfg.tickers_file}' geladen. "
@@ -783,26 +812,39 @@ class Backtester:
                 "configuration", field="rebalance_every_n", configured=self.cfg.rebalance_every_n)])
         horizon = observation_time(self.cfg.end, pd.Timestamp.now(tz="UTC"))
         start_day = pd.Timestamp(self.cfg.start).normalize()
+        if self.offline:
+            observe_runtime(self.cfg, "BT", requested_start=self.cfg.start, requested_end=self.cfg.end,
+                            execution_observed_through=horizon.isoformat())
         if start_day > observation_day(horizon):
+            if self.offline:
+                raise DataQualityError([quality_issue("PACKAGE_INVALID_RUN_WINDOW", self.cfg.end,
+                                                       "price_datastore", field="start/end")])
             return
         calendar = trading_calendar(TRADING_VENUE, start_day, observation_day(horizon), "rebalance")
         end_day = latest_complete_session(calendar, horizon)
         if end_day < start_day:
+            if self.offline:
+                raise DataQualityError([quality_issue("PACKAGE_INVALID_RUN_WINDOW", self.cfg.end,
+                                                       "price_datastore", field="start/end")])
             return
         end_exclusive = (end_day + pd.Timedelta(days=1)).date().isoformat()
         sessions = calendar.sessions_in_range(start_day, end_day).tz_localize(None)
 
-        px = download_close(tickers, self.cfg.start, end_exclusive, verbose=self.cfg.verbose, adjusted=adjusted)
-        px = _normalize_price_columns(validate_price_index(prices_through(px, end_day), end_day, "backtest_prices"))
-        px.columns = px.columns.astype(str)
-        in_window = px.loc[start_day:end_day]
-        non_sessions = in_window.index.difference(sessions)
-        price_diagnostics = [quality_issue("NON_SESSION_OBSERVATION", end_day, "backtest_prices",
-            field="date", severity="warning", dates=[str(day.date()) for day in non_sessions])] if len(non_sessions) else []
-        observe_runtime(self.cfg, "BT", price_data_quality=price_diagnostics)
-        px = in_window.loc[in_window.index.isin(sessions)]
-        if px.empty:
-            raise DataQualityError([quality_issue("EMPTY_PRICES", end_day, "backtest_prices")])
+        px = None
+        if self.offline:
+            self.offline.require_strategy_range(start_day, end_day, adjusted)
+        else:
+            px = download_close(tickers, self.cfg.start, end_exclusive, verbose=self.cfg.verbose, adjusted=adjusted)
+            px = _normalize_price_columns(validate_price_index(prices_through(px, end_day), end_day, "backtest_prices"))
+            px.columns = px.columns.astype(str)
+            in_window = px.loc[start_day:end_day]
+            non_sessions = in_window.index.difference(sessions)
+            price_diagnostics = [quality_issue("NON_SESSION_OBSERVATION", end_day, "backtest_prices",
+                field="date", severity="warning", dates=[str(day.date()) for day in non_sessions])] if len(non_sessions) else []
+            observe_runtime(self.cfg, "BT", price_data_quality=price_diagnostics)
+            px = in_window.loc[in_window.index.isin(sessions)]
+            if px.empty:
+                raise DataQualityError([quality_issue("EMPTY_PRICES", end_day, "backtest_prices")])
 
         # 2) Rebalance-Termine
         rdates = rebal_dates(px, start_day, end_day, self.cfg.frequency)
@@ -826,56 +868,68 @@ class Backtester:
         cur_holdings: List[str] = []
         equity_val = 1.0
 
-        # === PREPARE UNIVERSE, SECTORS, PRELOAD PRICES/RETS ===
-        # 2.1) Universe ermitteln (alles, was du Backtesten willst)
-        try:
-            universe_all = list(self.tickers)  # falls du self.tickers setzt
-        except Exception:
-            universe_all = load_universe_tickers(str(self.cfg.tickers_file))
-
-        # 2.2) Sector-Map (Ticker -> Sektor) – MUSS lockstep zum Runner sein
-        secmap_loaded = load_sector_map(self.cfg.sector_meta)  # z.B. aktien_oop/sp500_meta.csv
-
-        # fallback nur wenn wirklich nichts geladen werden konnte
-        if not secmap_loaded:
+        if self.offline:
+            universe_all = list(self.tickers)
+            secmap = dict(self.offline.package.sectors)
+            prices_all = None
+        else:
+            # === PREPARE UNIVERSE, SECTORS, PRELOAD PRICES/RETS ===
+            # 2.1) Universe ermitteln (alles, was du Backtesten willst)
             try:
-                meta_df = load_meta(str(self.cfg.sector_meta))
-                if isinstance(meta_df, dict):
-                    # meta_df: { "AAPL": {"sector": "..."} , ... }
-                    secmap_loaded = {
-                        str(t).strip().upper().replace(".", "-"): str(meta_df.get(t, {}).get("sector", "UNKNOWN"))
-                        for t in universe_all
-                    }
+                universe_all = list(self.tickers)  # falls du self.tickers setzt
             except Exception:
-                secmap_loaded = {}
+                universe_all = load_universe_tickers(str(self.cfg.tickers_file))
 
-        # Universe-spezifische Map (und UNKNOWN wenn nicht vorhanden)
-        secmap_pre = {
-            str(t).strip().upper().replace(".", "-"): secmap_loaded.get(str(t).strip().upper().replace(".", "-"),
-                                                                        "UNKNOWN")
-            for t in universe_all
-        }
+            # 2.2) Sector-Map (Ticker -> Sektor) – MUSS lockstep zum Runner sein
+            secmap_loaded = load_sector_map(self.cfg.sector_meta)  # z.B. aktien_oop/sp500_meta.csv
 
-        # 2.3) Preload-Fenster bestimmen
-        asof0 = pd.Timestamp(rdates[0])
-        _days = max(800, _period_to_days(getattr(self.cfg, "period", "800D")))
-        bt_start = (asof0 - pd.Timedelta(days=_days)).normalize()
+            # fallback nur wenn wirklich nichts geladen werden konnte
+            if not secmap_loaded:
+                try:
+                    meta_df = load_meta(str(self.cfg.sector_meta))
+                    if isinstance(meta_df, dict):
+                        # meta_df: { "AAPL": {"sector": "..."} , ... }
+                        secmap_loaded = {
+                            str(t).strip().upper().replace(".", "-"): str(meta_df.get(t, {}).get("sector", "UNKNOWN"))
+                            for t in universe_all
+                        }
+                except Exception:
+                    secmap_loaded = {}
 
-        # 2.4) Preise EINMAL laden & normalisieren (breit: Spalten = Ticker)
-        prices_all = download_close(
-            universe_all,
-            start=bt_start.date().isoformat(),
-            end=end_exclusive,
-            verbose=False, adjusted=adjusted
-        )
-        prices_all = _normalize_price_columns(prices_all)
-        prices_all = validate_price_index(prices_through(prices_all, end_day), end_day, "backtest_preload")
+            # Universe-spezifische Map (und UNKNOWN wenn nicht vorhanden)
+            secmap_pre = {
+                str(t).strip().upper().replace(".", "-"): secmap_loaded.get(str(t).strip().upper().replace(".", "-"),
+                                                                            "UNKNOWN")
+                for t in universe_all
+            }
 
-        secmap = {t: secmap_pre.get(t, "UNKNOWN") for t in universe_all}
+            # 2.3) Preload-Fenster bestimmen
+            asof0 = pd.Timestamp(rdates[0])
+            _days = max(800, _period_to_days(getattr(self.cfg, "period", "800D")))
+            bt_start = (asof0 - pd.Timedelta(days=_days)).normalize()
+
+            # 2.4) Preise EINMAL laden & normalisieren (breit: Spalten = Ticker)
+            prices_all = download_close(
+                universe_all,
+                start=bt_start.date().isoformat(),
+                end=end_exclusive,
+                verbose=False, adjusted=adjusted
+            )
+            prices_all = _normalize_price_columns(prices_all)
+            prices_all = validate_price_index(prices_through(prices_all, end_day), end_day, "backtest_preload")
+
+            secmap = {t: secmap_pre.get(t, "UNKNOWN") for t in universe_all}
         observe_runtime(self.cfg, "BT", universe_tickers=sorted(self.tickers),
                         universe_file=str(self.universe_file),
                         sector_meta=self.cfg.sector_meta, sector_mapping=secmap,
-                        preload_tickers=sorted(prices_all.columns), price_download_adjusted=adjusted)
+                        preload_tickers=sorted(prices_all.columns) if prices_all is not None else [],
+                        price_download_adjusted=adjusted)
+
+        offline_benchmarks = {}
+        if self.offline:
+            for ticker in (self.cfg.benchmark, str(self.cfg.benchmark2 or "").strip()):
+                if isinstance(ticker, str) and ticker.strip() and ticker not in offline_benchmarks:
+                    offline_benchmarks[ticker] = self.offline.benchmark(ticker, rdates[0], end_day, horizon)
 
         valuation_day = rdates[0]
         equity_rows.append({"date": valuation_day, "equity": equity_val})
@@ -887,7 +941,9 @@ class Backtester:
             days = sessions[(sessions >= valuation_day) & (sessions <= last_day)]
             held = [ticker for ticker, weight in cur_weights.items() if ticker != "CASH" and weight > 0]
             if held:
-                interval = px.reindex(days)
+                interval = (self.offline.strategy(held, valuation_day, last_day,
+                                                  daily_bar_available_at(last_day, calendar.tz), "valuation")
+                            if self.offline else px.reindex(days))
                 checked, _ = validate_prices(interval, held, last_day, len(days),
                                              "backtest_valuation", held=held)
                 returns = checked.pct_change(fill_method=None).iloc[1:]
@@ -910,6 +966,9 @@ class Backtester:
             event = rebalance_time(calendar, d)
             ready = event.execution_date <= end_day
             timing = event.evidence("awaiting_validation" if ready else "pending")
+            if self.offline:
+                timing["execution_available_at"] = self.offline.execution_boundary(event, calendar)
+                self.offline.evidence["events"].append(timing)
             observe_runtime(self.cfg, "BT", **timing, execution_observed_through=horizon.isoformat(),
                             decision_confirmed=False)
 
@@ -941,6 +1000,9 @@ class Backtester:
                 Vom Core aufgerufen als get_prices(universe, p.as_of, p.period, p.adjusted)
                 → as_of: Enddatum (YYYY-MM-DD), period: Lookback z.B. '800d'
                 """
+                if self.offline:
+                    return self.offline.load_prices(tickers, as_of, period, adjusted,
+                                                    observed_at=event.decision_time)
                 end = pd.Timestamp(as_of)
                 start = end - pd.Timedelta(days=_period_to_days(period))
                 return prices_all.loc[start:end].reindex(columns=list(tickers)).infer_objects()
@@ -986,6 +1048,7 @@ class Backtester:
                 dump_selection=bool(getattr(self.cfg, "dump_selection", False)),
                 dump_weights=bool(getattr(self.cfg, "dump_weights", False)),
                 dump_tag="BT",
+                dump_directory=Path(self.cfg.save_dir) / "dumps" if self.offline else None,
             )
 
             observe_runtime(self.cfg, "BT", cp,
@@ -998,7 +1061,8 @@ class Backtester:
                             cost_booking_method="legacy_capped_turnover",
                             cost_d4_basis="fixed_weight_diagnostic",
                             turnover_d4=None, cost_d4_estimate=None, cost_booked=None)
-            decision = self.data.regime_decision(self.cfg, _asof_str)
+            decision = (self.offline.regime_decision(self.cfg, _asof_str, observed_at=event.decision_time)
+                        if self.offline else self.data.regime_decision(self.cfg, _asof_str))
             observe_runtime(self.cfg, "BT", core_invoked=False, decision=decision)
             action = require_confirmed_regime(decision, _asof_str)
             observe_runtime(self.cfg, "BT", core_params_constructed=True, cadence_skipped=False)
@@ -1009,7 +1073,9 @@ class Backtester:
                     raise DataQualityError([quality_issue("UNKNOWN_PREVIOUS_STATE", _asof_str, "positions", field="holdings")])
                 held = [t for t, w in _old_weights_snapshot.items() if t != "CASH" and float(w) > 0]
                 if held:
-                    validate_prices(prices_all, held, _asof_str, 1, "backtest_preload", held=held)
+                    frame = (self.offline.strategy(held, d, d, event.decision_time, "signal_held")
+                             if self.offline else prices_all)
+                    validate_prices(frame, held, _asof_str, 1, "backtest_preload", held=held)
                 if decision["action"] == "HOLD":
                     new_w_dict = _old_weights_snapshot.copy()
                 elif decision["action"] == "SELL":
@@ -1051,10 +1117,18 @@ class Backtester:
             # <<< DEBUG-DUMP ENDE
 
             if not ready:
-                write_pending_timing(self.cfg.save_dir, "BT", event, new_w_dict, regime=decision)
+                evidence = {"configuration_evidence": evidence_snapshot(self.cfg),
+                            "execution_available_at": timing["execution_available_at"]} if self.offline else {}
+                write_pending_timing(self.cfg.save_dir, "BT", event, new_w_dict, regime=decision, **evidence)
                 continue
 
-            validate_execution_prices(px, event, _old_weights_snapshot, new_w_dict)
+            execution = px
+            if self.offline:
+                names = sorted({ticker for weights in (_old_weights_snapshot, new_w_dict)
+                                for ticker, weight in weights.items() if ticker != "CASH" and weight > 0})
+                execution = (self.offline.load_prices(names, event.execution_date, "1d", adjusted,
+                                                      observed_at=horizon, exact_close=True) if names else None)
+            validate_execution_prices(execution, event, _old_weights_snapshot, new_w_dict)
             raw_turnover = weight_turnover(_old_weights_snapshot, new_w_dict)
             turnover_eff = legacy_capped_turnover(raw_turnover, turnover_cap)
             trade_cost = transaction_cost_rate(turnover_eff, cost_bps, slippage_bps)
@@ -1067,7 +1141,9 @@ class Backtester:
             turnover_d4 = full_budget_turnover(previous_for_d4, new_w_dict, action=action)
             cost_d4_estimate = transaction_cost_rate(turnover_d4, cost_bps, slippage_bps)
             mark_through(event.execution_date)
-            timing = event.evidence("validated_model_close")
+            timing["execution_status"] = "validated_model_close"
+            if self.offline:
+                self.offline.record()
             observe_runtime(self.cfg, "BT", **timing, decision_confirmed=True,
                             turnover_d4=turnover_d4, cost_d4_estimate=cost_d4_estimate, cost_booked=trade_cost)
 
@@ -1324,7 +1400,8 @@ class Backtester:
                            index=False, run_id=getattr(self, "_run_id", None))
 
         if self.cfg.legacy_exposure_diagnostics is not False:
-            diagnostic = _legacy_diagnostic(self.cfg, start_day, end_day, end_exclusive, legacy_periods)
+            diagnostic = _legacy_diagnostic(self.cfg, start_day, end_day, end_exclusive, legacy_periods,
+                                            offline=self.offline, horizon=horizon)
             diagnostic_path = Path(str(out_prefix) + "_legacy_exposure_diagnostic.json")
             diagnostic["run_id"] = getattr(self, "_run_id", None)
             try:
@@ -1347,12 +1424,15 @@ class Backtester:
                            "vol": None, "sharpe": None, "alpha": None, "corr": None, "rel_vol": None}
             if not isinstance(ticker, str) or not ticker.strip():
                 return unavailable
-            try:
-                frame = download_close([ticker], start=start, end=end,
-                                       data_kind="benchmark", benchmark_symbol=ticker)
-                frame = validate_price_index(frame, end, "comparison_benchmark")
-            except (DataQualityError, OSError):
-                return unavailable
+            if self.offline:
+                frame = offline_benchmarks[ticker]
+            else:
+                try:
+                    frame = download_close([ticker], start=start, end=end,
+                                           data_kind="benchmark", benchmark_symbol=ticker)
+                    frame = validate_price_index(frame, end, "comparison_benchmark")
+                except (DataQualityError, OSError):
+                    return unavailable
             if ticker not in frame:
                 return unavailable
             # Missing benchmark sessions can be carried forward for the comparison.
@@ -1360,7 +1440,11 @@ class Backtester:
             series = pd.to_numeric(frame[ticker], errors="coerce")
             if (frame[ticker].notna() & (~np.isfinite(series) | (series <= 0))).any():
                 return unavailable
-            quotes = series.reindex(eq_series.index)
+            if self.offline:
+                # Align already validated native-calendar closes to the reporting grid.
+                quotes = series.reindex(series.index.union(eq_series.index)).ffill().reindex(eq_series.index)
+            else:
+                quotes = series.reindex(eq_series.index)
             if pd.isna(quotes.iloc[0]) or quotes.count() < 2:
                 return unavailable
             close = quotes.ffill()
@@ -1736,6 +1820,8 @@ def _build_cfg_from_config_and_cli(a: argparse.Namespace) -> BTConfig:
         benchmark_ticker=bm_primary,  # (nur setzen, wenn das Feld in BTConfig existiert)
         dual_benchmark=bool(bm_dual),
         benchmark2=bm_secondary,
+        price_package=getattr(a, "price_package", None),
+        dataset_id=getattr(a, "dataset_id", None),
         dump_decision_bundles=bool(dump_bundles),
         dump_selection=bool(dump_selection),
         dump_weights=bool(dump_weights),
@@ -1813,6 +1899,7 @@ def _build_cfg_from_config_and_cli(a: argparse.Namespace) -> BTConfig:
 # ---------------------------------------
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Momentum Backtester")
+    add_price_package_arguments(ap)
     ap.add_argument("--config", help="TOML-Konfigdatei (z. B. aktien_oop/backtest_config.toml)")
 
     ap.add_argument("--tickers")
@@ -1873,6 +1960,11 @@ def main():
 
     # --- Run meta (global) ---
     iso, run_id = _now_local_str("Europe/Berlin")
+    if offline_requested(cfg):
+        bt = Backtester(cfg)
+        bt._run_id = run_id
+        bt.run()
+        return
     out_dir = Path("aktien_oop")
     meta_path = out_dir / f"bt_meta_{run_id}.json"
     meta = {

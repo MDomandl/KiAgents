@@ -71,6 +71,15 @@ class _PriceSeries:
 
 
 @dataclass(frozen=True)
+class SeriesCoverage:
+    tickers: tuple[str, ...]
+    calendar: str
+    price_basis: str
+    start: date
+    end: date
+
+
+@dataclass(frozen=True)
 class PricePackage:
     dataset_id: str
     source: str
@@ -83,6 +92,15 @@ class PricePackage:
     _series: Mapping[str, _PriceSeries] = field(repr=False, compare=False)
     purpose: str = field(init=False, default=RESEARCH_PURPOSE)
     binding_eligible: bool = field(init=False, default=False)
+
+    @property
+    def series(self) -> Mapping[str, SeriesCoverage]:
+        """Coverage and roles from the validated package, without reopening its files."""
+        return MappingProxyType({
+            role: SeriesCoverage(tuple(series.prices.columns), series.calendar, series.price_basis,
+                                 series.prices.index[0].date(), series.prices.index[-1].date())
+            for role, series in self._series.items()
+        })
 
     def read_prices(self, *, role: str, price_basis: str, tickers: Sequence[str],
                     start: date, end: date, observed_at: datetime) -> PriceWindow:

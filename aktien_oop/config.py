@@ -160,6 +160,8 @@ class Config:
     decision_prefix: str = "RUN"  # Runner schreibt RUN_*.json
     as_of: str = ""
     execution_as_of: str | None = None
+    price_package: str | None = None
+    dataset_id: str | None = None
     max_lookback_days: int = 360  # Sicherheits-Puffer, falls as_of genutzt wird
     max_active_names: int = 8
 
@@ -194,11 +196,15 @@ class Config:
             ),
         )
         object.__setattr__(self, "save_dir", Path(self.save_dir).resolve())
-        self.save_dir.mkdir(parents=True, exist_ok=True)
+        if self.price_package is None and self.dataset_id is None:
+            self.save_dir.mkdir(parents=True, exist_ok=True)
 
     @classmethod
     def from_cli(cls):
+        from .offline_prices import add_price_package_arguments
+
         ap = argparse.ArgumentParser()
+        add_price_package_arguments(ap)
         # im Argumentparser:
         ap.add_argument(
             "--config", dest="configs", action="append", type=str, default=[],
@@ -415,6 +421,8 @@ class Config:
             force_rebalance=_bool_merge(args.force_rebalance, "force_rebalance", cls.force_rebalance),
             as_of=as_of,
             execution_as_of=args.execution_as_of or core_cfg.get("execution_as_of") or d.get("execution_as_of"),
+            price_package=args.price_package,
+            dataset_id=args.dataset_id,
             period=period,
             max_lookback_days=max_lookback_days,
             max_active_names=_coalesce(args.max_active_names,

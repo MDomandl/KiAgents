@@ -82,4 +82,36 @@ Die erwartete ID stammt aus der Auswahl des Aufrufers. Der Reader prüft sie geg
 
 `start` und `end` liegen im bereitgestellten Rollenfenster. `observed_at` enthält eine Zeitzone. Eine angeforderte Sitzung vor ihrer D6-Verfügbarkeit sperrt die Abfrage. Für eine historische Signalanfrage muss der Aufrufer den Signal-Beobachtungszeitpunkt übergeben. Ein komplett handelsfreies Teilfenster ergibt eine leere Matrix. Struktur-, Integritäts- und Abfragefehler verwenden blockierende `DataQualityError`-Diagnosen mit Feld und gegebenenfalls Kursrolle, Ticker und Sitzung.
 
-Für Arbeitspaket 2 sind ein kontrolliert ausgewähltes Universum, ein veröffentlichter Datenstand mit ausreichendem Warm-up und benötigten Zusatzreihen sowie die Weitergabe der erwarteten ID und der D6-Beobachtungszeiten durch BT, RUN und AO erforderlich.
+## Gepinnter Offline-Modus für BT, RUN und AO
+
+BT und RUN aktivieren den Offline-Modus gemeinsam über `--price-package` mit einem absoluten lokalen Paketpfad und `--dataset-id` mit der erwarteten Manifest-ID. Das Paket bestimmt Universum und Sektoren. Die bisherigen Dateiquellen, der Yahoo-Cache und Yahoo-Abfragen gehören zum Standardmodus. Der Offline-Adapter verwendet ausschließlich die vom V1-Reader geprüften Paketdaten. Ein unvollständiger Pin, fehlerhafte Hashes, falsche Kursrollen oder fehlende Pflichtkurse sperren den Lauf.
+
+| Verwendung | Rolle und Kursbasis | Beobachtung |
+|---|---|---|
+| Signal und gehaltene Aktien | `strategy_close`, adjustiert | Entscheidungsgrenze des Signals nach D6 |
+| Bewertung im BT | `strategy_close`, adjustiert | Letzte bewertete Sitzung nach D6 verfügbar |
+| Ausführung | `strategy_close`, adjustiert | Erst bei verfügbarer, festgelegter Ausführungssitzung nach D6 |
+| Regime | `regime_close`, `^GSPC`, Anbieter-Schlusskurs | Entscheidungsgrenze des Signals nach D6 |
+| Benchmark und optional aktivierte BT-Diagnose | `benchmark_close` oder `benchmark2_close`, adjustiert | Native Sitzungen bis zur Grenze des BT-Laufs |
+
+D6 setzt die Tageskursverfügbarkeit auf die nächste lokale Mitternacht. Der Ausführungszeitpunkt (Börsenschluss) bleibt separat erfasst. Eine ausstehende Entscheidung enthält keinen Ausführungskurs. RUN speichert seinen Forschungszustand in `offline-<Dataset-Hash>` unter dem angegebenen Ausgabeverzeichnis. Ausstehende Entscheidungen sind an die ID gebunden. Beim SXR8.DE-Vergleich werden die XETR-Pflichtsitzungen vor der Ausrichtung auf die US-Berichtstage geprüft. Liegt an einem Berichtstag kein neuer verfügbarer Xetra-Schluss vor, kann der zuletzt verfügbare native Schluss für den Vergleich fortgeschrieben werden. Pflichtkurslücken im nativen Kalender sperren die Benchmarkabfrage.
+
+Für freigegebene Ausgabepfade schreiben BT und RUN `BT_price_package.json` beziehungsweise `RUN_price_package.json` und geben je einen `[PRICE_PACKAGE]`-Nachweis aus. Beide enthalten Paket- und Manifestbezug, Kursrollen, Zeitfenster, Kurswert-Hashes, D6-Grenzen, Diagnosen und die Forschungsfreigabe. Die JSON-Dateien enthalten zusätzlich die bestehende Konfigurationsevidenz. AO reicht einen Pin an beide Prozesse weiter. Bestätigte, zeitlich passende Entscheidungsdateien und passende Prozessnachweise sind Voraussetzung für den Vergleich. Fehler und ausstehende RUN-Ausführungen sperren die Vergleichsbestätigung. Das AO-Run-Manifest enthält die erwartete ID, die Prozessnachweise und den Prüfstatus.
+
+### Kontrollierter Referenzlauf mit AP2a
+
+Das Beispiel nutzt den Monatsschluss 2025-06-30 innerhalb des [freigegebenen AP2a-Zeitraums](m180-datastore-ap2a.md), um Regime, Signal und nächste Ausführung gemeinsam zu prüfen. Der konfigurierte RUN-Stichtag 2025-04-30 bleibt Teil der AP2a-Reader-Prüfung. Das zusätzliche Referenzfenster ändert keine Konfigurationsdateien oder Strategieparameter.
+
+```powershell
+# Aus dem AiAgents-Root
+$datasetId = 'sha256:e05daa9e3b4cb43f630945434632de0dd3e2f1a2d3d1108245c543039af7e14e'
+$packagePath = (Resolve-Path "artifacts/m180-datastore-ap2a/$($datasetId.Replace(':', '-'))").Path
+$output = Join-Path (Get-Location) '.venv311/ap2b-research'
+.venv311/Scripts/python.exe -B -m aktien_oop.backtest --config aktien_oop/backtest_config.toml --start 2025-06-25 --end 2025-07-01 --benchmark SXR8.DE --benchmark2 SPY --save-dir "$output/bt" --price-package $packagePath --dataset-id $datasetId
+.venv311/Scripts/python.exe -B -m aktien_oop.main --config aktien_oop/configs/runner_config.toml --as-of 2025-06-30 --execution-as-of 2025-07-02T04:00:00Z --save-dir "$output/run" --price-package $packagePath --dataset-id $datasetId
+
+# Aus dem benachbarten automation-agents-Root mit denselben Variablen
+../AiAgents/.venv311/Scripts/python.exe -B -m scripts.run_bt_run_agent --start 2025-06-25 --end 2025-07-01 --offline-output-root "$output/ao" --price-package $packagePath --dataset-id $datasetId
+```
+
+Die Freigabe bleibt `strategy_research`, `binding_eligible=false` und `provider_point_in_time_unverified`. Ergebnisparität und der stückbasierte Modell-NAV bleiben eigenständige Abnahmen.
