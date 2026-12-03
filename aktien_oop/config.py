@@ -143,6 +143,9 @@ class Config:
     friction_eps: float = 0.0
     weight_round_step: float = 0.0
     max_turnover_cap: float = 1.0
+    cost_bps: float = 0.0
+    slippage_bps: float = 0.0
+    min_history_days: int = 0
 
     require_above_sma: bool = False
     regime_below_action: str = "HOLD"
@@ -320,12 +323,6 @@ class Config:
         if "max_turnover_cap" in lim_cfg:
             d.setdefault("max_turnover_cap", lim_cfg["max_turnover_cap"])
 
-        if "cost_bps" in lim_cfg:
-            d.setdefault("cost_bps", lim_cfg["cost_bps"])
-
-        if "slippage_bps" in lim_cfg:
-            d.setdefault("slippage_bps", lim_cfg["slippage_bps"])
-
         if "max_lookback_days" in lim_cfg:
             d.setdefault("max_lookback_days", lim_cfg["max_lookback_days"])
 
@@ -405,6 +402,9 @@ class Config:
                 cfg_toml.get("max_turnover_cap"),
                 cls.max_turnover_cap,
             )),
+            cost_bps=_coalesce(cfg_toml.get("cost_bps"), cls.cost_bps),
+            slippage_bps=_coalesce(cfg_toml.get("slippage_bps"), cls.slippage_bps),
+            min_history_days=int(_coalesce(cfg_toml.get("min_history_days"), cls.min_history_days)),
 
             max_per_sector=_coalesce(args.max_per_sector,
                                      d.get("max_per_sector"),

@@ -152,7 +152,7 @@ class RebalanceBooking:
     sales: float
 
 
-def _observed_at(value, as_of):
+def validate_model_observation_time(value, as_of):
     if not isinstance(value, datetime) or value.utcoffset() is None:
         _fail("INVALID_MODEL_OBSERVATION_TIME", as_of, "observed_at")
     return value
@@ -191,7 +191,7 @@ def value_at_close(state: PortfolioState, close: ModelClose, observed_at: dateti
     calendar = trading_calendar(TRADING_VENUE, state.as_of, close.session, "model_accounting")
     if not calendar.is_session(state.as_of.isoformat()) or not calendar.is_session(close.session.isoformat()):
         _fail("INVALID_MODEL_VALUATION_SESSION", close.session, "session")
-    if _observed_at(observed_at, close.session) < daily_bar_available_at(close.session):
+    if validate_model_observation_time(observed_at, close.session) < daily_bar_available_at(close.session):
         _fail("MODEL_CLOSE_NOT_AVAILABLE", close.session, "observed_at")
     elapsed_sessions = len(calendar.sessions_in_range(state.as_of.isoformat(), close.session.isoformat())) - 1
     cash = state.cash
@@ -211,7 +211,7 @@ def book_rebalance(state: PortfolioState, plan: RebalancePlan, close: ModelClose
         _fail("MODEL_EVENT_ALREADY_PASSED", execution, "execution_date")
     if state.as_of > plan.signal_day:
         _fail("MODEL_STATE_AFTER_SIGNAL", plan.signal_day, "as_of")
-    if _observed_at(observed_at, execution) < daily_bar_available_at(execution):
+    if validate_model_observation_time(observed_at, execution) < daily_bar_available_at(execution):
         return None
     if close is None or close.session != execution:
         _fail("MISSING_MODEL_EXECUTION_CLOSE", execution, "prices")

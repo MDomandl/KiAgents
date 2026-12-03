@@ -11,7 +11,7 @@ import stat
 from zoneinfo import ZoneInfo
 
 from .core_calc import DataQualityError, quality_issue, trading_calendar
-from .portfolio_accounting import ModelClose
+from .portfolio_accounting import ModelClose, ModelCosts, PortfolioState, RebalancePlan
 from .rebalance import TRADING_TIMEZONE, TRADING_VENUE
 
 
@@ -45,6 +45,25 @@ class QualifiedCloseHistory:
     listing: str
     price_basis: str
     closes: tuple[ModelClose, ...]
+
+
+@dataclass(frozen=True)
+class QualifiedAccountingReplay:
+    manifest: Path
+    initial_state: PortfolioState
+    end: date
+    schedule: tuple[tuple[RebalancePlan, ModelCosts], ...]
+    valuation_costs: ModelCosts
+
+
+@dataclass(frozen=True)
+class QualifiedAccountingObservation:
+    manifest: Path
+    state: PortfolioState
+    session: date
+    observed_at: datetime
+    costs: ModelCosts
+    plan: RebalancePlan | None = None
 
 
 def _fail(code, field, *, ticker=None, session=None):

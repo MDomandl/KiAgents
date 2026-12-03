@@ -35,6 +35,7 @@ from .rebalance import (
 from .market_data_validation import daily_bar_available_at
 from aktien_oop.data_client import DataClient
 from aktien_oop.offline_prices import OfflinePrices, add_price_package_arguments, offline_requested
+from .qualified_closes import QualifiedAccountingReplay
 from .config import Config
 
 import numpy as np
@@ -647,9 +648,12 @@ def _period_to_days(period) -> int:
 class Backtester:
     offline: OfflinePrices | None = None
 
-    def __init__(self, cfg: BTConfig):
+    def __init__(self, cfg: BTConfig, *, start_in_cash: bool = False):
         self.cfg = cfg
         self.offline = OfflinePrices(cfg, "BT") if offline_requested(cfg) else None
+        if start_in_cash and self.offline is None:
+            raise ValueError("Explicit cash start requires a pinned offline package")
+        self.start_in_cash = start_in_cash
         if self.offline:
             self.data = self.offline
             return
@@ -669,7 +673,36 @@ class Backtester:
         if getattr(self.cfg, "verbose", False):
             print(msg)
 
-    def run(self):
+    @staticmethod
+    def _replay_qualified_accounting(fixture: QualifiedAccountingReplay):
+        """Replay the approved BRK-B fixture in session order, with daily NAV marks."""
+        from .portfolio_accounting import book_rebalance, value_at_close
+        from .qualified_closes import load_qualified_model_closes
+        from .rebalance import daily_bar_available_at
+
+        history = load_qualified_model_closes(fixture.manifest, "BRK-B",
+                                              start=fixture.initial_state.as_of, end=fixture.end)
+        executions = {plan.event_id[1]: (plan, costs) for plan, costs in fixture.schedule}
+        sessions = {close.session for close in history.closes[1:]}
+        if len(executions) != len(fixture.schedule) or not executions.keys() <= sessions:
+            raise ValueError("Each fixture execution must have a distinct approved session after the start")
+        state = fixture.initial_state
+        marks = {}
+        for close in history.closes:
+            day = close.session
+            observed = daily_bar_available_at(day)
+            if day in executions:
+                plan, costs = executions[day]
+                booking = book_rebalance(state, plan, close, observed, costs)
+                state = booking.state
+                marks[day] = (state, booking.after, booking)
+            else:
+                marks[day] = (state, value_at_close(state, close, observed, fixture.valuation_costs), None)
+        return history.dataset_id, marks
+
+    def run(self, *, qualified_accounting: QualifiedAccountingReplay | None = None):
+        if qualified_accounting is not None:
+            return self._replay_qualified_accounting(qualified_accounting)
         observe_runtime(self.cfg, "BT", core_invoked=False, core_params_constructed=False,
                         decision=None, decision_confirmed=False, data_quality_status="pending", data_quality=[],
                         execution_status=None, signal_as_of=None, decision_time=None,
@@ -864,7 +897,8 @@ class Backtester:
         trades_log: List[Dict[str, Any]] = []
 
         # Laufender Portfoliozustand
-        cur_weights = pd.Series(dtype=float)  # index=ticker, val=weight
+        cur_weights = pd.Series({"CASH": 1.0} if self.start_in_cash else {}, dtype=float)
+        previous_snapshot = {"origin": "synthetic_cash"} if self.start_in_cash else None
         cur_holdings: List[str] = []
         equity_val = 1.0
 
@@ -970,7 +1004,8 @@ class Backtester:
                 timing["execution_available_at"] = self.offline.execution_boundary(event, calendar)
                 self.offline.evidence["events"].append(timing)
             observe_runtime(self.cfg, "BT", **timing, execution_observed_through=horizon.isoformat(),
-                            decision_confirmed=False)
+                            decision_confirmed=False, previous_snapshot=previous_snapshot,
+                            cash_yield_annual=self.cfg.cash_yield_annual)
 
             # Universum mit genügend Historie
             valid_cols_asof = list(universe_all)
@@ -1100,7 +1135,8 @@ class Backtester:
             new_w_dict = validate_trade_weights(new_w_dict, _asof_str, "target_weights",
                                                 require_complete=action == "PROCEED")
             observe_runtime(self.cfg, "BT", data_quality_status="valid",
-                            data_quality=[] if scores_ser is None else scores_ser.attrs.get("data_quality", []))
+                            data_quality=[] if scores_ser is None else scores_ser.attrs.get("data_quality", []),
+                            friction_weights=None if scores_ser is None else scores_ser.attrs.get("friction_weights"))
 
             self._dbg(
                 f"[BT/DBG] core_new_w_len={len(new_w_dict)} "
@@ -1149,6 +1185,8 @@ class Backtester:
 
             # 6) cur_weights setzen (nach Turnover-Berechnung)
             cur_weights = pd.Series(new_w_dict, dtype=float)
+            previous_snapshot = {"origin": "BT", "signal_as_of": timing["signal_as_of"],
+                                 "execution_date": timing["execution_date"]}
             cur_weights = cur_weights.sort_index()
             cur_holdings = list(cur_weights.index)
 
@@ -1951,7 +1989,7 @@ def parse_args() -> argparse.Namespace:
     return ap.parse_args()
 
 
-def main():
+def main(*, start_in_cash: bool = False):
     args = parse_args()
     cfg = _build_cfg_from_config_and_cli(args)
     print(f"[CFG] benchmark={cfg.benchmark} dual_benchmark={cfg.dual_benchmark} benchmark2={cfg.benchmark2}")
@@ -1961,10 +1999,12 @@ def main():
     # --- Run meta (global) ---
     iso, run_id = _now_local_str("Europe/Berlin")
     if offline_requested(cfg):
-        bt = Backtester(cfg)
+        bt = Backtester(cfg, start_in_cash=start_in_cash)
         bt._run_id = run_id
         bt.run()
         return
+    if start_in_cash:
+        raise ValueError("Explicit cash start requires a pinned offline package")
     out_dir = Path("aktien_oop")
     meta_path = out_dir / f"bt_meta_{run_id}.json"
     meta = {

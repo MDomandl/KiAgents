@@ -22,6 +22,7 @@ from json import dumps
 from dataclasses import asdict
 from .config import Config, normalize_ticker, setup_logging
 from .configuration_evidence import observe_runtime, evidence_snapshot
+from .qualified_closes import QualifiedAccountingObservation
 from .data_client import DataClient
 from .offline_prices import OfflinePrices, offline_requested
 from .engine import SignalEngine
@@ -189,6 +190,28 @@ class RunCfgNormalized:
 
 class Runner:
     offline: OfflinePrices | None = None
+
+    @staticmethod
+    def _observe_qualified_accounting(fixture: QualifiedAccountingObservation):
+        """Observe one approved BRK-B fixture session and optionally confirm its plan."""
+        from .portfolio_accounting import book_rebalance, validate_model_observation_time, value_at_close
+        from .qualified_closes import load_qualified_model_closes
+        from .rebalance import daily_bar_available_at
+
+        plan = fixture.plan
+        session = fixture.session
+        observed_at = validate_model_observation_time(fixture.observed_at, session)
+        if plan is not None and plan.event_id[1] != session:
+            raise ValueError("The plan must execute on the observed session")
+        if plan is not None and observed_at < daily_bar_available_at(session):
+            return book_rebalance(fixture.state, plan, None, observed_at, fixture.costs)
+        history = load_qualified_model_closes(fixture.manifest, "BRK-B", start=session, end=session)
+        close, = history.closes
+        if plan is None:
+            mark = value_at_close(fixture.state, close, observed_at, fixture.costs)
+            return history.dataset_id, fixture.state, mark, None
+        booking = book_rebalance(fixture.state, plan, close, observed_at, fixture.costs)
+        return history.dataset_id, booking.state, booking.after, booking
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -484,6 +507,7 @@ class Runner:
             # === Meta ===
             rebalance=norm["rebalance"],
             max_lookback_days=getattr(cfg, "max_lookback_days", None),
+            min_history_days=getattr(cfg, "min_history_days", 0),
 
             dump_scores=True,
             dump_selection=bool(getattr(cfg, "dump_selection", False)),
@@ -506,7 +530,9 @@ class Runner:
     # ---------------------------
     # Main
     # ---------------------------
-    def run(self) -> None:
+    def run(self, *, qualified_accounting: QualifiedAccountingObservation | None = None):
+        if qualified_accounting is not None:
+            return self._observe_qualified_accounting(qualified_accounting)
         observe_runtime(self.cfg, "RUN", core_invoked=False, core_params_constructed=False,
                         decision=None, decision_confirmed=False, data_quality_status="pending", data_quality=[], execution_status=None,
                         signal_as_of=None, signal_forced=None, decision_time=None, execution_date=None, execution_time=None,
@@ -719,7 +745,15 @@ class Runner:
 
         as_of_regime = as_of_str
         observe_runtime(self.cfg, "RUN", params, decision=decision,
-                        core_params_constructed=True)
+                        core_params_constructed=True,
+                        cash_yield_annual=self.cfg.cash_yield_annual,
+                        previous_snapshot=None if prev_snapshot is None else {
+                            "execution_date": str(prev_snapshot.as_of.date()),
+                            "origin": prev_snapshot.origin,
+                            "signal_as_of": (
+                                None if prev_snapshot.signal_as_of is None else str(prev_snapshot.signal_as_of.date())
+                            ),
+                        })
         # Jetzt erst der Core-Call:
         if action == "PROCEED":
             observe_runtime(self.cfg, "RUN", core_invoked=True)
@@ -733,7 +767,9 @@ class Runner:
             if action == "HOLD" and prev_snapshot is None:
                 raise DataQualityError([quality_issue("UNKNOWN_PREVIOUS_STATE", as_of_regime, "positions", field="holdings")])
             if held:
-                probe = _get_prices(held, params.as_of, params.period, params.adjusted)
+                probe = (self.offline.strategy(sorted(held), signal_day, signal_day, event.decision_time,
+                                               "signal_held", adjusted=params.adjusted)
+                         if self.offline else _get_prices(held, params.as_of, params.period, params.adjusted))
                 validate_prices(probe, held, as_of_regime, 1, "portfolio_prices", held=held)
             if action == "HOLD":
                 # Portfolio unverändert weiterführen
@@ -750,6 +786,7 @@ class Runner:
         weights = validate_trade_weights(weights, as_of_str, "target_weights",
                                         require_complete=action == "PROCEED", normalize_symbols=True)
         observe_runtime(self.cfg, "RUN", data_quality_status="valid",
+                        friction_weights=None if scores is None else scores.attrs.get("friction_weights"),
                         data_quality=[] if scores is None else scores.attrs.get("data_quality", []))
         if proposal is not None:
             proposed_target = validate_trade_weights(proposal["target_weights"], as_of_str, "target_weights",
@@ -1044,7 +1081,8 @@ class Runner:
         logging.info("Filter-Statistik: %s", dict(self.engine.fail_counts))
 
         self.store.save_positions(sel.assign(as_of=event.execution_date),
-                                  snapshot_as_of=event.execution_date, signal_as_of=signal_day)
+                                  snapshot_as_of=event.execution_date, signal_as_of=signal_day,
+                                  origin="RUN")
         pending_file.unlink(missing_ok=True)
 
         filter_stats = locals().get("filter_stats", {})
