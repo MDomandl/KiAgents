@@ -1,6 +1,8 @@
 # Projektstatus `aktien_oop`
 
-Stand: 12. Oktober 2026, Repository-Basis `59b2eb3`
+Fix- und Testnachweis vom 12. Oktober 2026 auf Repository-Basis `59b2eb3`.
+Die Aussage zur Seed-Migration wurde am 3. Dezember 2026 anhand des lokalen
+M190-Quellstands ergänzt.
 
 ## Einordnung
 
@@ -9,9 +11,9 @@ Portfoliozustand. Das separate Projekt `automation-agents` nutzt diese
 Funktionalität und orchestriert darauf den BT/RUN-Ablauf. Die Systemgrenze und
 die belegten Verträge sind in [architecture.md](architecture.md) festgehalten.
 
-## Aktuell abgesicherter Fix-Stand
+## Dokumentierter Fix-Stand vom 12. Oktober 2026
 
-Die jüngsten Änderungen beheben zusammenhängende Fehler an Konfiguration und
+Der dokumentierte Fix-Stand behebt zusammenhängende Fehler an Konfiguration und
 Portfolio-Snapshots:
 
 - `Config.from_cli()` übernimmt `include_cash` und `cash_yield_annual` aus dem
@@ -38,27 +40,16 @@ von `aktien_oop` lesen.
 
 ## Reproduzierbare Testumgebung
 
-Die erwartete Laufzeit ist Python 3.11. Vom Repository-Root aus wird die
-Entwicklungsumgebung unter Windows so synchronisiert und geprüft:
-
-```powershell
-py -3.11 -m venv .venv311
-.venv311\Scripts\python.exe -m pip install -r aktien_oop/requirements-dev.txt
-.venv311\Scripts\python.exe -m pytest aktien_oop/tests
-```
-
-Unter macOS/Linux werden entsprechend `.venv311/bin/python` und `python3.11`
-verwendet. `requirements-dev.txt` bindet die Laufzeitabhängigkeiten aus
-`requirements.txt` ein und ergänzt `pytest`. Die Abhängigkeiten sind vor jedem
-Testlauf zu synchronisieren, nicht nur beim erstmaligen Erstellen der Umgebung.
+Das verbindliche Setup mit Python 3.11, `.venv311`, Synchronisierung der
+Entwicklungsabhängigkeiten und Testaufruf steht in [AGENTS.md](../../AGENTS.md#aktien_oop).
 
 Die fokussierten Regressionstests liegen insbesondere in
 `test_config_cash.py`, `test_backtest_empty_positions.py` und
 `test_store_positions.py`. Der vollständige Stand wird mit der gesamten Suite
 unter `aktien_oop/tests` geprüft.
 
-Der dokumentierte Stand wurde am 12. Oktober 2026 mit Python 3.11.9 und den
-synchronisierten Entwicklungsabhängigkeiten geprüft: `34 passed`. Dabei traten
+Der Testlauf vom 12. Oktober 2026 ergab mit Python 3.11.9 und synchronisierten
+Entwicklungsabhängigkeiten `34 passed`. Dabei traten
 zwei bekannte NumPy-`RuntimeWarning`s im Test des leeren Backtest-Snapshots auf;
 sie führten nicht zu Testfehlern.
 
@@ -72,7 +63,15 @@ nicht überall technisch erzwungen. Beides ist bei späteren Refactorings als
 Kompatibilitäts- beziehungsweise Architekturrisiko zu behandeln; dieser
 Dokumentationsstand nimmt keine entsprechende Produktionsänderung vorweg.
 
-Die Seed-Logik in `automation-agents` ist noch nicht auf die neue tri-state
-Lesegrenze migriert. Sie kann anschließend
-`PortfolioStore.load_positions_snapshot_before()` verwenden, ohne die
-Snapshot-Semantik selbst aus CSV-Zeilen ableiten zu müssen.
+## Lokaler Implementierungsstand der Seed-Migration
+
+Im lokalen M190-Stand von `automation-agents` (`581ec6d7f7db`) verwendet der
+[Seed-Adapter](../../../automation-agents/app/infrastructure/storage/portfolio_store_previous_state_seeder.py)
+`PortfolioStore.load_positions_snapshot_before()`. Bei einem fehlenden
+Snapshot bleibt der Runner-Zustand unverändert. Ein explizit leerer Snapshot
+wird als Flat-Zustand geschrieben. Ein nicht leerer Snapshot ersetzt den
+Zustand des betreffenden Stichtags. Die
+[Regressionstests](../../../automation-agents/tests/unit/infrastructure/storage/test_portfolio_store_previous_state_seeder.py)
+decken diese Fälle ab. Die Prüfung für diesen Eintrag beschränkte sich auf
+Quellcode und Testdefinitionen. Integrationsabschluss und Freigabe bleiben
+separat nachzuweisen.
