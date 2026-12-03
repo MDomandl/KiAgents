@@ -22,5 +22,24 @@ Diese Datei definiert die gemeinsamen Leitplanken und verweist auf die ausführb
 
 ## Kontext und Übergabe
 
-- Kontext nach Aufgabenbezug beschaffen. Große Dokumente abschnittsweise lesen und Such- und Tool-Ausgaben begrenzen. Historische Reports, Daten und Sicherungen nur bei konkretem Aufgabenbezug einbeziehen.
-- Vor Session-Wechsel oder Compaction eine kurze Übergabe sichern: Repository und verifizierte Revision, Ziel, relevante Pfade oder Symbole, erledigte Arbeit und Prüfergebnisse, offene Punkte und nächster Schritt.
+- Mit bekannten Pfaden, Symbolen und Dokumentabschnitten beginnen. Suchen auf betroffene Verzeichnisse begrenzen, zuerst Treffer statt ganzer Dateien ausgeben und Logs auf Ergebnis und relevante Fehler kürzen. Historische Reports, Daten und Sicherungen nur bei konkretem Aufgabenbezug laden.
+- Vor Compaction, Session- oder Agentenwechsel einen kopierbaren Markdown-Block im Chat sichern und ihn beim Wechsel als Startnachricht verwenden. Übergaben normalerweise auf maximal 300 Wörter begrenzen. Komplexe Aufgaben können mehr Platz erfordern.
+
+### Übergabeformat
+
+- Checkout — je betroffenem Repository Name, Worktree-Pfad, Branch, verifizierter HEAD und relevante lokale Änderungen
+- Auftrag und Scope — Ziel, Abnahmekriterium, Grenzen und offene Freigaben
+- Erledigt — abgeschlossene Schritte und Ergebnisse
+- Einstiegspunkte — repo-relative Pfade und Symbole oder Dokumentabschnitte
+- Entscheidungen — Beschluss und kurzer Grund
+- Verifikation — Test- oder Prüfbefehl, Ergebnis und geprüfter Stand. Ausgelassene Prüfungen mit Grund angeben.
+- Offene Findings — Auswirkung, Beleg und gegebenenfalls Blocker
+- Nächster Schritt — eine konkrete Aktion mit erwartetem Ergebnis
+
+### Wechsel und Wiederaufnahme
+
+- **Manuelle Compaction:** Am nächsten stabilen Zwischenstand erwägen, wenn alte Analysen oder Logs den Kontext dominieren, der nächste Schritt viel Kontext benötigt oder etwa 150.000 Kontext-Tokens erreicht sind. Die Tokenzahl ist ein experimenteller Richtwert.
+- **Neue Session:** Für ein klar abgegrenztes neues Arbeitspaket, einen Checkout-Wechsel oder die Fortsetzung nach einer Unterbrechung.
+- **Agentenwechsel:** Für einen unabhängigen Review, eine benötigte Fähigkeit oder wegen der Verfügbarkeit des Clients.
+- **Wiederaufnahme:** Die `AGENTS.md` des Ziel-Checkouts verwenden. Falls sie im Startkontext fehlt, gezielt lesen. Branch, HEAD und relevante lokale Änderungen einmal abgleichen. Bei unverändertem Arbeitsstand an den genannten Einstiegspunkten fortsetzen. Eine erneute Bestandsaufnahme entfällt. Bei Abweichungen die betroffenen Diffs, Befunde und Prüfnachweise gezielt prüfen.
+- **Schutzvorgaben:** Die Regeln des Ziel-Checkouts und die Schutzvorgaben der Zielsession anwenden. Freigaben und Berechtigungen früherer Sessions vor ihrer Nutzung auf Gültigkeit und Geltungsbereich prüfen.
