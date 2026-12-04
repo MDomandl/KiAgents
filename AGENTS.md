@@ -43,3 +43,19 @@ Diese Datei definiert die gemeinsamen Leitplanken und verweist auf die ausführb
 - **Agentenwechsel:** Für einen unabhängigen Review, eine benötigte Fähigkeit oder wegen der Verfügbarkeit des Clients.
 - **Wiederaufnahme:** Die `AGENTS.md` des Ziel-Checkouts verwenden. Falls sie im Startkontext fehlt, gezielt lesen. Branch, HEAD und relevante lokale Änderungen einmal abgleichen. Bei unverändertem Arbeitsstand an den genannten Einstiegspunkten fortsetzen. Eine erneute Bestandsaufnahme entfällt. Bei Abweichungen die betroffenen Diffs, Befunde und Prüfnachweise gezielt prüfen.
 - **Schutzvorgaben:** Die Regeln des Ziel-Checkouts und die Schutzvorgaben der Zielsession anwenden. Freigaben und Berechtigungen früherer Sessions vor ihrer Nutzung auf Gültigkeit und Geltungsbereich prüfen.
+
+## Risikobasierte KI-gestützte Entwicklung
+
+Vor Beginn Risikoklasse und Begründung in einem Satz festhalten. Maßgeblich sind mögliche Fehlerfolgen, betroffene Verträge und Seiteneffekte. Bei mehreren Risiken gilt die höchste Klasse. Werden weitere Auswirkungen sichtbar, Einstufung und Prüfumfang vor der Fortsetzung anpassen.
+
+| Klasse | Mindestprüfung | Beispiele aus `aktien_oop` und `automation-agents` |
+|---|---|---|
+| **R1 · gering** | Gezielte Tests oder Dokumentationsprüfungen. Zusätzliches Review bei Bedarf. | Tippfehler, Linkkorrekturen und redaktionelle Klarstellungen ohne Änderung fachlicher Aussagen oder Freigaberegeln. |
+| **R2 · mittel** | Gezielte und erweiterte Regressionen für betroffene Pfade und Aufrufer. Review auf die ermittelten Risiken ausrichten. | Änderung am lokalen Reportformat bei stabilen Decision Bundles oder besserer Fehlertext für einen fehlgeschlagenen AO-Subprozess bei unveränderter Statussemantik. |
+| **R3 · hoch** | Umfassende Tests der betroffenen Pfade und Verträge, einschließlich Negativ- und Zustandsfolgefällen, soweit einschlägig. Unabhängiges Review und ausdrückliche menschliche Freigabe des geprüften Stands vor Integration, Veröffentlichung oder zustandswirksamer Ausführung. | D1–D6, Gewichtung, Kosten, Cash und NAV, RUN-Bestätigung, Snapshot-Persistenz und BT-Seeding, Änderungen an gemeinsamen CLI-, TOML- oder Bundle-Verträgen, Datenmigrationen, Datenschutz und zentrale Architekturänderungen. |
+
+Analyse, Umsetzung, Tests und Korrekturen innerhalb des freigegebenen Arbeitspakets zusammenfassen. Klärungsbedarf, Scope-Erweiterungen und bestehende Freigabepunkte gezielt adressieren. Bei unverändertem Stand den vorhandenen Kontext nach dem bestehenden Übergabekonzept weiterverwenden.
+
+Für jeden Auftrag ein geeignetes Modell und einen angemessenen Reasoning-Effort empfehlen. Codex und, sofern verfügbar, Claude Code können die Rollen Umsetzung und Review in beide Richtungen übernehmen. Ein unabhängiges Review führt ein separates Review-Gegenüber durch, das an der Umsetzung unbeteiligt war. Es prüft den konkreten Diff und die zugehörigen Nachweise. Für Nachreviews die behobenen Findings und betroffenen Auswirkungen prüfen. Bei neu betroffenen Verträgen den Prüfumfang entsprechend erweitern.
+
+Bestehende Schutz-, Test-, Review- und Freigabevorgaben haben Vorrang. Dazu gehören die vorgeschriebene Testumgebung und Testsuite, Regressionstests bei Bugfixes, vorgeschriebene Reviewanfragen, Prüfungen in beiden Repositories bei betroffenen Integrationsverträgen und das Verbot automatischer PR-Merges. Ergebnisqualität, Kontingentverbrauch und Nachbesserungsaufwand zur weiteren Anpassung des Vorgehens heranziehen.
