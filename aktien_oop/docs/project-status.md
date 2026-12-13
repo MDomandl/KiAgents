@@ -75,3 +75,36 @@ Zustand des betreffenden Stichtags. Die
 decken diese Fälle ab. Die Prüfung für diesen Eintrag beschränkte sich auf
 Quellcode und Testdefinitionen. Integrationsabschluss und Freigabe bleiben
 separat nachzuweisen.
+
+## M2.16 · Synthetische Strategievalidierung, Stufe A
+
+[`compare_stage_a`](../strategy_research.py) vergleicht im Speicher die
+Festgewichtssemantik aus `Backtester.run.mark_through` mit der Gewichtsdrift des
+M1.80-Kerns. Eingaben sind ein expliziter `PortfolioState` am Startschluss, die
+letzte XNYS-Sitzung, ein Beobachtungszeitpunkt und eingefrorene `RebalancePlan`-Objekte.
+Beide Modelle bewerten den Altbestand durch den D6-Ausführungsschluss. HOLD
+belässt die Gewichte beziehungsweise Modellmengen. SELL wechselt in Cash.
+Gebühren, Slippage und Cashzins sind null.
+
+`SyntheticDataset` ordnet stabile Instrument-IDs kanonischen Modell-Tickern zu.
+Für jede erwartete XNYS-Sitzung liefert `SyntheticClose` die Ereignisabdeckung,
+die gemeinsame Verfügbarkeit der Schlusskurse und die Preise der benötigten
+Instrumente in USD je `model_unit`. Ausschließlich explizit ereignisfreie
+Sitzungen werden unterstützt. Bei `pending` kann derselbe unveränderte Plan mit
+späterem Beobachtungszeitpunkt erneut ausgewertet werden. Fehlende Pflichtkurse
+einer verfügbaren Sitzung blockieren auch bei einem späteren offenen Termin.
+`pending` und `blocked` liefern Diagnosen ohne NAV-Reihe. Doppelte
+Ausführungstermine werden vor der Buchung abgewiesen. Jeder Aufruf beginnt beim
+expliziten Startzustand.
+
+Ergebnisse sind als `strategy_research`, Stufe `A` und
+`binding_eligible=false` gekennzeichnet. Die synthetische Qualifikation gilt
+für das bereitgestellte Fenster. Der
+[analytische Referenztest](../tests/test_strategy_research.py) verifiziert bei
+Start-NAV 100 die Pfade `100 → 105 → 110,25` und `100 → 105 → 110,00`
+mit absoluter Toleranz `1e-10` und relativer Toleranz `0`.
+
+Verifikation mit Python 3.11.9 und isolierten Testausgaben im temporären
+Verzeichnis. Alle 14 Stufe-A-Fälle und die vollständige AiAgents-Suite mit
+48 Fällen bestanden. Die gezielten AO-M1-Vertragstests ergaben 146 bestandene
+Fälle. Der optionale Fall mit externen M1.80-Referenzdateien wurde übersprungen.
