@@ -108,3 +108,30 @@ Verifikation mit Python 3.11.9 und isolierten Testausgaben im temporären
 Verzeichnis. Alle 14 Stufe-A-Fälle und die vollständige AiAgents-Suite mit
 48 Fällen bestanden. Die gezielten AO-M1-Vertragstests ergaben 146 bestandene
 Fälle. Der optionale Fall mit externen M1.80-Referenzdateien wurde übersprungen.
+
+## M2.17 · Synthetische Strategievalidierung, Stufe B
+
+[`run_stage_b`](../strategy_research.py) nutzt dieselben synthetischen
+Kurs- und Ereignisprüfungen wie Stufe A. Der Aufruf erhält einen expliziten
+Startzustand, die Vorlaufhistorie, `CalcParams` und die effektiven D1-Werte des
+Profils. `^GSPC` dient bei aktivem Regimefilter als eigene synthetische
+Referenzreihe. Die Core-Auswahl erhält ausschließlich bis zum D6-Signalzeitpunkt
+verfügbare Kurse, bewertete Signalgewichte einschließlich Cash und gehaltene
+Titel. Der endgültige Zielvorschlag bleibt bis zur Ausführung eingefroren.
+
+Am D6-Ausführungsschluss bewertet M1.80 den Altbestand, berechnet den D4-Turnover
+einschließlich Cash und belastet Gebühren und Slippage einmalig. Die Buchung
+liefert den fortgeschriebenen Zustand. Standardmäßig gelten die Gebühren und
+Slippage aus `CalcParams` bei Cashzins null. Ein explizites `ModelCosts`
+überschreibt diese Werte, etwa für den Nullkostenvergleich. Der Forschungslauf
+beginnt bei jedem Aufruf mit dem expliziten Startzustand. `pending` und `blocked` enthalten keine
+NAV-Reihe und keinen Endzustand. Das Ergebnis ist `strategy_research`, Stufe
+`B`, mit `binding_eligible=false`.
+
+Der [Core-Integrationsfall](../tests/test_strategy_research_stage_b.py) belegt
+bei Friction `0,125` für Titel A ein Kandidatengewicht von 50 %, ein Signal- und
+Zielgewicht von 43,75 % und ein Vorhandelsgewicht von 68,75 %. Bei Vorhandels-NAV
+6 ergeben sich 25 % D4-Turnover, Gebühr 0,00150, Slippage 0,00075 und Netto-NAV
+5,99775. Der Nullkostenvergleich hält für den Bewertungseffekt die Entscheidungen
+konstant und vergleicht für den Strategieeffekt zwei Ziele im Driftmodell. Ein
+separater Lauf mit Kosten misst die Kostenwirkung bei derselben Zielentscheidung.

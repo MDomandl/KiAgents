@@ -1,12 +1,18 @@
-"""M2 stage A comparison on explicitly supplied, synthetic XNYS closes."""
+"""M2 strategy research on explicitly supplied, synthetic XNYS closes."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 import math
+from types import SimpleNamespace
+
+import pandas as pd
 
 from .config import normalize_ticker
-from .core_calc import trade_number, weight_turnover
+from .core_calc import (
+    CalcParams, _period_to_days, calculate_portfolio, require_confirmed_regime, trade_number, weight_turnover,
+)
+from .data_client import decide_regime, regime_above_sma
 from .market_data_validation import (
     DataQualityError, TRADING_VENUE, daily_bar_available_at, quality_issue, trading_calendar,
 )
@@ -14,6 +20,7 @@ from .portfolio_accounting import (
     ModelClose, ModelCosts, PortfolioState, RebalancePlan, book_rebalance,
     validate_model_observation_time, value_at_close,
 )
+from .rebalance import rebalance_time, scheduled_signal_days
 
 
 QUANTITY_BASIS = "model_unit"
@@ -21,6 +28,7 @@ PRICE_BASIS = "synthetic_close_usd_per_model_unit"
 _COSTS = ModelCosts(0, 0, 0)
 _PENDING_CLOSE = "RESEARCH_CLOSE_NOT_AVAILABLE"
 _PENDING_EXECUTION = "RESEARCH_EXECUTION_NOT_AVAILABLE"
+_REGIME_TICKER = "^GSPC"
 
 
 @dataclass(frozen=True)
@@ -39,6 +47,16 @@ class SyntheticDataset:
     dataset_id: str
     instruments: Mapping[str, str]  # Stable instrument ID -> canonical model ticker.
     closes: Sequence[SyntheticClose]
+
+
+@dataclass(frozen=True)
+class ResearchProfile:
+    """Effective profile identity and D1 settings supplied with a synthetic run."""
+
+    name: str
+    require_above_sma: bool
+    regime_below_action: str
+    regime_sma_days: int
 
 
 def _fail(code, session, field, **details):
@@ -90,7 +108,7 @@ def _index_fixture(dataset, start, end):
     for day in sessions:
         if day not in by_session:
             _fail("MISSING_RESEARCH_SESSION", day, "session")
-    return sessions, by_session, ids_by_ticker
+    return sessions, {day: by_session[day] for day in sessions}, ids_by_ticker
 
 
 def _index_plans(plans, start, end, ids_by_ticker):
@@ -152,6 +170,12 @@ def _daily_model(day, nav, previous_nav, weights):
     return {"nav": nav, "return": daily_return, "weights": dict(weights)}
 
 
+def _require_available(row, observed_at, *, execution):
+    if observed_at < row.available_at:
+        code = _PENDING_EXECUTION if execution else _PENDING_CLOSE
+        _fail(code, row.session, "available_at", available_at=row.available_at.isoformat())
+
+
 def _compare(sessions, by_session, ids_by_ticker, by_execution, state, observed_at):
     daily = []
     previous_close = None
@@ -160,9 +184,7 @@ def _compare(sessions, by_session, ids_by_ticker, by_execution, state, observed_
     for day in sessions:
         row = by_session[day]
         plan = by_execution.get(day)
-        if observed_at < row.available_at:
-            code = _PENDING_EXECUTION if plan is not None else _PENDING_CLOSE
-            _fail(code, day, "available_at", available_at=row.available_at.isoformat())
+        _require_available(row, observed_at, execution=plan is not None)
         target = plan.target_weights if plan is not None else {}
         stock_targets = {ticker for ticker, weight in target.items() if ticker != "CASH" and weight > 0}
         required = state.quantities.keys() | stock_targets
@@ -210,43 +232,231 @@ def _compare(sessions, by_session, ids_by_ticker, by_execution, state, observed_
     return daily
 
 
-def compare_stage_a(dataset: SyntheticDataset, start: PortfolioState, *, end: date,
-                    quantity_basis: str, plans: Sequence[RebalancePlan], observed_at: datetime) -> dict:
-    """Replay two models from one snapshot. Pending and blocked results have no NAV series."""
-    result = dict(
-        kind="strategy_research", binding_eligible=False, stage="A", contract_version="M2.14/A/1",
-        model_versions={"fixed_weight": "M1-fixed-weight/1", "weight_drift": "M1.80/1"},
+def _state_evidence(state):
+    return dict(session=state.as_of.isoformat(), currency=state.currency, cash=state.cash,
+                quantities=dict(state.quantities))
+
+
+def _result(dataset, start, end, quantity_basis, observed_at, stage, model_versions, costs):
+    return dict(
+        kind="strategy_research", binding_eligible=False, stage=stage, contract_version=f"M2.14/{stage}/1",
+        model_versions=model_versions,
         dataset_id=dataset.dataset_id, calendar=TRADING_VENUE, price_basis=PRICE_BASIS,
         quantity_basis=quantity_basis, instruments=None, end=str(end),
         observed_at=str(observed_at),
-        start_state=dict(session=start.as_of.isoformat(), currency=start.currency,
-                         cash=start.cash, quantities=dict(start.quantities)),
-        costs=dict(fee_bps=_COSTS.fee_bps, slippage_bps=_COSTS.slippage_bps,
-                   cash_yield_annual=_COSTS.cash_yield_annual),
+        start_state=_state_evidence(start), costs=asdict(costs) if costs is not None else None,
         events=[], daily=None, status="blocked", diagnostics=[],
     )
-    try:
-        validate_model_observation_time(observed_at, start.as_of)
-        if start.currency != "USD" or quantity_basis != QUANTITY_BASIS:
-            _fail("INCONSISTENT_RESEARCH_START_BASIS", start.as_of, "quantity_basis")
-        sessions, by_session, ids_by_ticker = _index_fixture(dataset, start.as_of, end)
-        result["instruments"] = dict(dataset.instruments)
-        unknown = start.quantities.keys() - ids_by_ticker.keys()
-        if unknown:
-            _fail("UNKNOWN_RESEARCH_INSTRUMENT", start.as_of, "quantities", ticker=min(unknown))
-        by_execution = _index_plans(plans, start.as_of, end, ids_by_ticker)
-        result["events"] = [dict(
-            signal_as_of=plan.signal_day.isoformat(), decision_time=plan.timing.decision_time.isoformat(),
-            execution_date=day.isoformat(), execution_time=plan.timing.execution_time.isoformat(),
-            execution_available_at=by_session[day].available_at.isoformat(),
-            action=plan.action, target_weights=dict(plan.target_weights),
-        ) for day, plan in by_execution.items()]
 
+
+def _prepare_fixture(result, dataset, start, history_start, end, quantity_basis, observed_at):
+    validate_model_observation_time(observed_at, start.as_of)
+    if start.currency != "USD" or quantity_basis != QUANTITY_BASIS:
+        _fail("INCONSISTENT_RESEARCH_START_BASIS", start.as_of, "quantity_basis")
+    if type(history_start) is not date or history_start > start.as_of:
+        _fail("INVALID_RESEARCH_WINDOW", start.as_of, "history_start")
+    sessions, by_session, ids_by_ticker = _index_fixture(dataset, history_start, end)
+    result["instruments"] = dict(dataset.instruments)
+    if start.as_of not in by_session:
+        _fail("INVALID_RESEARCH_WINDOW", start.as_of, "start_state")
+    unknown = start.quantities.keys() - ids_by_ticker.keys()
+    if unknown:
+        _fail("UNKNOWN_RESEARCH_INSTRUMENT", start.as_of, "quantities", ticker=min(unknown))
+    return sessions, by_session, ids_by_ticker
+
+
+def _event_evidence(plan, execution_row):
+    return dict(
+        signal_as_of=plan.signal_day.isoformat(), decision_time=plan.timing.decision_time.isoformat(),
+        execution_date=plan.timing.execution_date.date().isoformat(),
+        execution_time=plan.timing.execution_time.isoformat(),
+        execution_available_at=execution_row.available_at.isoformat() if execution_row is not None else None,
+        action=plan.action, target_weights=dict(plan.target_weights),
+    )
+
+
+def _record_failure(result, error):
+    result["diagnostics"] = error.diagnostics
+    if error.diagnostics[0]["code"] in (_PENDING_CLOSE, _PENDING_EXECUTION):
+        result["status"] = "pending"
+
+
+def compare_stage_a(dataset: SyntheticDataset, start: PortfolioState, *, end: date,
+                    quantity_basis: str, plans: Sequence[RebalancePlan], observed_at: datetime) -> dict:
+    """Replay two models from one snapshot. Pending and blocked results have no NAV series."""
+    result = _result(dataset, start, end, quantity_basis, observed_at, "A",
+                     {"fixed_weight": "M1-fixed-weight/1", "weight_drift": "M1.80/1"}, _COSTS)
+    try:
+        sessions, by_session, ids_by_ticker = _prepare_fixture(
+            result, dataset, start, start.as_of, end, quantity_basis, observed_at,
+        )
+        by_execution = _index_plans(plans, start.as_of, end, ids_by_ticker)
+        result["events"] = [_event_evidence(plan, by_session[day]) for day, plan in by_execution.items()]
         result["daily"] = _compare(sessions, by_session, ids_by_ticker, by_execution, start, observed_at)
     except DataQualityError as error:
-        result["diagnostics"] = error.diagnostics
-        if error.diagnostics[0]["code"] in (_PENDING_CLOSE, _PENDING_EXECUTION):
-            result["status"] = "pending"
+        _record_failure(result, error)
+    else:
+        result["status"] = "qualified"
+    return result
+
+
+def _signal_frame(by_session, ids_by_ticker, timing, tickers, period):
+    signal = timing.signal_as_of.date()
+    first_ordinal = signal.toordinal() - _period_to_days(period)
+    rows = {}
+    for day, row in by_session.items():
+        if day > signal:
+            break
+        if day.toordinal() < first_ordinal:
+            continue
+        if row.available_at > timing.decision_time:
+            _fail("RESEARCH_SIGNAL_PRICE_UNAVAILABLE_AT_DECISION", day, "available_at",
+                  signal_as_of=signal.isoformat(), available_at=row.available_at.isoformat())
+        rows[day] = dict(_model_close(row, ids_by_ticker, tickers).prices)
+    frame = pd.DataFrame.from_dict(rows, orient="index", columns=tickers)
+    return frame.set_axis(pd.DatetimeIndex(frame.index))
+
+
+def _freeze_signal(timing, state, valuation, params, profile, sectors, by_session, ids_by_ticker):
+    signal = timing.signal_as_of.date()
+    effective = replace(params, as_of=signal.isoformat())
+    gate = SimpleNamespace()
+
+    def above_sma(*, as_of, sma_days, period):
+        if _REGIME_TICKER not in ids_by_ticker:
+            _fail("MISSING_RESEARCH_REGIME_SERIES", signal, "instruments", ticker=_REGIME_TICKER)
+        frame = _signal_frame(by_session, ids_by_ticker, timing, (_REGIME_TICKER,), period)
+        above, gate.regime_diagnostics = regime_above_sma(frame, as_of, sma_days, "research_regime_close")
+        return above
+
+    gate.sp500_above_200dma = above_sma
+    regime_config = SimpleNamespace(**asdict(profile), period=effective.period)
+    regime = decide_regime(gate, regime_config, effective.as_of)
+    action = require_confirmed_regime(regime, effective.as_of)
+    holdings = sorted(state.quantities)
+    signal_weights = dict(valuation.weights)
+    target = {}
+    friction = None
+    diagnostics = list(getattr(gate, "regime_diagnostics", ()))
+    if action == "PROCEED":
+        universe = sorted(ids_by_ticker.keys() - {_REGIME_TICKER})
+        frame = _signal_frame(by_session, ids_by_ticker, timing, universe, effective.period)
+
+        def calculate(at_signal):
+            return calculate_portfolio(
+                universe, at_signal, lambda *_: frame, lambda _: sectors,
+                prev_holdings=holdings, prev_weights=signal_weights,
+            )
+
+        target, scores = calculate(effective)
+        diagnostics.extend(scores.attrs.get("data_quality", ()))
+        # Core only exposes the candidate trace with file dumps enabled. A neutral
+        # Friction control on the same signal inputs exposes it in memory.
+        candidate = calculate(replace(effective, friction_eps=0.0))[0] if effective.friction_eps else target
+        friction = dict(eps=effective.friction_eps, previous_weights=signal_weights,
+                        candidate_weights=dict(candidate), target_weights=dict(target))
+
+    plan = RebalancePlan(signal, action, target)
+    evidence = _event_evidence(plan, by_session.get(plan.event_id[1]))
+    evidence.update(execution_status="pending", signal_weights=signal_weights, signal_holdings=holdings,
+                    regime_reason=regime["reason"], friction=friction, signal_diagnostics=diagnostics)
+    return plan, evidence
+
+
+def _replay_stage_b(events, days, by_session, ids_by_ticker, signals, state, observed_at,
+                    costs, params, profile, sectors):
+    daily = []
+    pending = None
+    previous_nav = None
+    for day in days:
+        row = by_session[day]
+        execute = pending is not None and pending[0].event_id[1] == day
+        _require_available(row, observed_at, execution=execute)
+        required = set(state.quantities)
+        if execute:
+            plan, evidence = pending
+            required.update(ticker for ticker, weight in plan.target_weights.items() if ticker != "CASH" and weight > 0)
+        close = _model_close(row, ids_by_ticker, required)
+        booking_details = None
+        if execute:
+            booking = book_rebalance(state, plan, close, observed_at, costs)
+            if booking is None:
+                _fail(_PENDING_EXECUTION, day, "available_at")
+            state, valuation = booking.state, booking.after
+            evidence["execution_status"] = "booked"
+            booking_details = dict(
+                signal_as_of=plan.signal_day.isoformat(), pretrade_weights=dict(booking.before.weights),
+                d4_turnover=booking.turnover, pretrade_nav=booking.before.nav, fees=booking.fees,
+                slippage=booking.slippage, net_nav=valuation.nav, state=_state_evidence(state),
+            )
+            pending = None
+        else:
+            valuation = value_at_close(state, close, observed_at, costs)
+
+        if day in signals:
+            if pending is not None:
+                _fail(_PENDING_EXECUTION, pending[0].event_id[1], "execution_date")
+            timing = signals[day]
+            if row.available_at > timing.decision_time:
+                _fail("RESEARCH_SIGNAL_PRICE_UNAVAILABLE_AT_DECISION", day, "available_at",
+                      signal_as_of=day.isoformat(), available_at=row.available_at.isoformat())
+            state_available_at = by_session[state.as_of].available_at
+            if state_available_at > timing.decision_time:
+                _fail("RESEARCH_STATE_NOT_AVAILABLE_AT_DECISION", day, "state",
+                      state_as_of=state.as_of.isoformat(), available_at=state_available_at.isoformat())
+            pending = _freeze_signal(timing, state, valuation, params, profile, sectors, by_session, ids_by_ticker)
+            events.append(pending[1])
+
+        daily.append(dict(session=day.isoformat(),
+                          weight_drift=_daily_model(day, valuation.nav, previous_nav, valuation.weights),
+                          model_quantities=dict(state.quantities), model_cash=valuation.cash, booking=booking_details))
+        previous_nav = valuation.nav
+    if pending is not None:
+        _fail(_PENDING_EXECUTION, pending[0].event_id[1], "execution_date")
+    return daily, _state_evidence(state)
+
+
+def run_stage_b(dataset: SyntheticDataset, start: PortfolioState, *, history_start: date, end: date,
+                quantity_basis: str, observed_at: datetime, profile: ResearchProfile, params: CalcParams,
+                sectors: Mapping[str, str], costs: ModelCosts | None = None) -> dict:
+    """Replay D6 signals and bookings. An explicit cost model overrides CalcParams fees/slippage."""
+    result = _result(dataset, start, end, quantity_basis, observed_at, "B",
+                     {"weight_drift": "M1.80/1", "strategy": "M1-core/1"}, costs)
+    result.update(history_start=str(history_start), profile=None, effective_parameters=None, final_state=None)
+    try:
+        sessions, by_session, ids_by_ticker = _prepare_fixture(
+            result, dataset, start, history_start, end, quantity_basis, observed_at,
+        )
+        if _REGIME_TICKER in start.quantities:
+            _fail("RESEARCH_REGIME_IN_HOLDINGS", start.as_of, "quantities", ticker=_REGIME_TICKER)
+        if (not isinstance(profile.name, str) or not profile.name.strip()
+                or type(profile.require_above_sma) is not bool or profile.regime_below_action not in ("HOLD", "SELL")
+                or type(profile.regime_sma_days) is not int or profile.regime_sma_days < 1):
+            _fail("INVALID_RESEARCH_PROFILE", start.as_of, "profile")
+        if params.adjusted is not False:
+            _fail("INCONSISTENT_RESEARCH_PRICE_BASIS", start.as_of, "adjusted")
+        if (params.rebalance not in ("weekly", "monthly") or _period_to_days(params.period) < 1
+                or params.dump_scores or params.dump_selection or params.dump_weights or params.dump_directory is not None
+                or not isinstance(sectors, Mapping)):
+            _fail("INVALID_RESEARCH_STRATEGY_PARAMETERS", start.as_of, "params")
+        if costs is None:
+            costs = ModelCosts(params.cost_bps, params.slippage_bps)
+            result["costs"] = asdict(costs)
+        params = replace(params, as_of=start.as_of.isoformat(), cost_bps=costs.fee_bps, slippage_bps=costs.slippage_bps,
+                         friction_eps=trade_number(params.friction_eps, start.as_of, "friction_eps"))
+        result["profile"] = asdict(profile)
+        result["effective_parameters"] = asdict(params)
+        del result["effective_parameters"]["as_of"]  # The effective as_of is each event's signal_as_of.
+        calendar = trading_calendar(TRADING_VENUE, start.as_of, end, "strategy_research")
+        signal_days = scheduled_signal_days(calendar, pd.Timestamp(start.as_of), pd.Timestamp(end), params.rebalance)
+        signals = {day.date(): rebalance_time(calendar, day) for day in signal_days}
+        days = [day for day in sessions if day >= start.as_of]
+        result["daily"], result["final_state"] = _replay_stage_b(
+            result["events"], days, by_session, ids_by_ticker, signals, start, observed_at,
+            costs, params, profile, dict(sectors),
+        )
+    except DataQualityError as error:
+        _record_failure(result, error)
     else:
         result["status"] = "qualified"
     return result
