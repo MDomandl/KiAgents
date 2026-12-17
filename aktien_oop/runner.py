@@ -270,6 +270,26 @@ class Runner:
             raise DataQualityError([quality_issue("INVALID_SNAPSHOT_BUDGET", as_of, "positions", field="weight")])
         return d
 
+    def _previous_snapshot_for_signal(self, signal_day: pd.Timestamp) -> PositionSnapshot | None:
+        snapshot = self.store.load_positions_snapshot_before(signal_day + pd.Timedelta(days=1))
+        if (snapshot is not None and snapshot.as_of == signal_day
+                and (snapshot.signal_as_of is None or snapshot.signal_as_of >= signal_day)):
+            return self.store.load_positions_snapshot_before(signal_day)
+        return snapshot
+
+    def _read_execution_proposal(self, path: Path, signal_day: pd.Timestamp) -> dict | None:
+        proposal = json.loads(path.read_text(encoding="utf-8"))
+        known_start = proposal.get("previous_state_known")
+        if known_start is None:
+            # Older pending files did not explicitly distinguish unknown from Flat.
+            runtime = proposal.get("configuration_evidence", {}).get("runtime", {})
+            if "previous_snapshot" in runtime:
+                known_start = runtime["previous_snapshot"] is not None
+            else:
+                known_start = (bool(proposal.get("old_weights"))
+                               or self._previous_snapshot_for_signal(signal_day) is not None)
+        return proposal if known_start else None
+
     def _write_decision_bundle(self, as_of_raw, old_w, new_w, *, regime=None, turnover_raw=None,
                                turnover_eff=None, turnover_d4=None, cost_d4_estimate=None,
                                first_run_no_prev_state=False, timing=None) -> None:
@@ -585,6 +605,7 @@ class Runner:
                                                norm["rebalance"])[-1]
         # A later invocation can observe an older outstanding execution, at its original close.
         state_dir = self.offline.state_dir if self.offline else cfg.save_dir
+        proposal = None
         pending_files = [] if later_as_of else sorted(Path(state_dir).glob("RUN_timing_pending_*.json"))
         for pending in pending_files:
             pending_day = pd.Timestamp(pending.stem.removeprefix("RUN_timing_pending_"))
@@ -593,6 +614,9 @@ class Runner:
             pending_calendar = trading_calendar(TRADING_VENUE, pending_day, day, "rebalance")
             pending_event = rebalance_time(pending_calendar, pending_day)
             if execution_cutoff >= daily_bar_available_at(pending_event.execution_date, pending_calendar.tz):
+                proposal = self._read_execution_proposal(pending, pending_day)
+                if proposal is None:
+                    continue
                 signal_day, calendar = pending_day, pending_calendar
                 break
 
@@ -600,7 +624,8 @@ class Runner:
         ready = execution_cutoff >= daily_bar_available_at(event.execution_date, calendar.tz)
         as_of_str = signal_day.date().isoformat()
         pending_file = state_dir / f"RUN_timing_pending_{as_of_str}.json"
-        proposal = json.loads(pending_file.read_text(encoding="utf-8")) if pending_file.exists() else None
+        if proposal is None and pending_file.exists():
+            proposal = self._read_execution_proposal(pending_file, signal_day)
         if self.offline and proposal is not None and proposal.get("dataset_id") != self.offline.package.dataset_id:
             raise DataQualityError([quality_issue("PACKAGE_PENDING_DATASET_MISMATCH", as_of_str,
                                                    "rebalance", field="dataset_id")])
@@ -722,10 +747,7 @@ class Runner:
         logging.debug("RUN CalcParams dump: %s", cp_path)
 
         # === prev_holdings für Turnover-Buffer (aus Snapshot VOR as_of) ===
-        prev_snapshot = self.store.load_positions_snapshot_before(signal_day + pd.Timedelta(days=1))
-        if (prev_snapshot is not None and prev_snapshot.as_of == signal_day
-                and (prev_snapshot.signal_as_of is None or prev_snapshot.signal_as_of >= signal_day)):
-            prev_snapshot = self.store.load_positions_snapshot_before(signal_day)
+        prev_snapshot = self._previous_snapshot_for_signal(signal_day)
         prev_df = None if prev_snapshot is None else prev_snapshot.positions
         old_w = self._weights_from_positions(prev_df, as_of_str)
         prev_holdings = list(old_w)
@@ -802,8 +824,11 @@ class Runner:
                 evidence = {"dataset_id": self.offline.package.dataset_id,
                             "configuration_evidence": evidence_snapshot(cfg),
                             "execution_available_at": timing["execution_available_at"]} if self.offline else {}
-                write_pending_timing(state_dir, "RUN", event, weights, regime=decision, forced=forced,
-                                     old_weights=old_w, frequency=norm["rebalance"], **evidence)
+                # A target from an unknown start cannot be resumed as an execution plan.
+                kind = "RUN_target" if is_first_run else "RUN"
+                write_pending_timing(state_dir, kind, event, weights, regime=decision, forced=forced,
+                                     old_weights=old_w, previous_state_known=not is_first_run,
+                                     frequency=norm["rebalance"], **evidence)
             logging.info("Signal %s ermittelt, Ausführung am %s ausstehend.", as_of_str, timing["execution_date"])
             return
 
@@ -813,7 +838,10 @@ class Runner:
         execution_prices = self.data.load_prices(names, timing["execution_date"], "1d", params.adjusted,
                                                  exact_close=True, **execution_observation) if names else None
         validate_execution_prices(execution_prices, event, old_w, weights)
-        turnover_d4 = full_budget_turnover(None if is_first_run else old_w, weights, action=action)
+        if is_first_run:
+            raise DataQualityError([quality_issue("UNKNOWN_PREVIOUS_STATE", as_of_regime, "positions",
+                                                   field="holdings")])
+        turnover_d4 = full_budget_turnover(old_w, weights, action=action)
         cost_d4_estimate = transaction_cost_rate(turnover_d4, params.cost_bps, params.slippage_bps)
         timing["execution_status"] = "validated_model_close"
         if self.offline:

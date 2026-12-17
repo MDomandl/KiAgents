@@ -17,15 +17,16 @@ class PositionSnapshot:
 
 class PortfolioStore:
 
-    def __init__(self, save_dir: Path):
+    def __init__(self, save_dir: Path, *, recover_pending: bool = True):
         self.save_dir = Path(save_dir)
-        save_dir.mkdir(parents=True, exist_ok=True)
         self.positions_path = self.save_dir / "portfolio_positions.csv"
         self.snapshots_path = self.save_dir / "portfolio_snapshots.csv"
         self.positions_pending_path = self.save_dir / "portfolio_positions.csv.pending"
         self.snapshots_pending_path = self.save_dir / "portfolio_snapshots.csv.pending"
         self.snapshots_staging_path = self.save_dir / "portfolio_snapshots.csv.pending.tmp"
-        self._complete_pending_snapshot_write()
+        if recover_pending:
+            self.save_dir.mkdir(parents=True, exist_ok=True)
+            self._complete_pending_snapshot_write()
         self.rankings_log   = self.save_dir / "rankings_log.csv"
         self.runs_log       = self.save_dir / "runs_log.csv"
         self.topk_log       = self.save_dir / "topk_log.csv"
@@ -128,6 +129,7 @@ class PortfolioStore:
         signal_as_of: str | pd.Timestamp | None = None,
         origin: str | None = None,
     ) -> None:
+        self.save_dir.mkdir(parents=True, exist_ok=True)
         self._complete_pending_snapshot_write()
         df = df.copy()
         if "as_of" not in df.columns:
