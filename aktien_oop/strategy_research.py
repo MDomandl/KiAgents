@@ -1,4 +1,4 @@
-"""M2 strategy research on explicitly supplied, synthetic XNYS closes."""
+"""M2 strategy research on synthetic or pinned historical XNYS closes."""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -13,6 +13,9 @@ from .core_calc import (
     CalcParams, _period_to_days, calculate_portfolio, require_confirmed_regime, trade_number, weight_turnover,
 )
 from .data_client import decide_regime, regime_above_sma
+from .historical_research import (
+    HISTORICAL_PRICE_BASIS, HISTORICAL_QUANTITY_BASIS, HistoricalDataset, HistoricalState, prepare_history,
+)
 from .market_data_validation import (
     DataQualityError, TRADING_VENUE, daily_bar_available_at, quality_issue, trading_calendar,
 )
@@ -51,7 +54,7 @@ class SyntheticDataset:
 
 @dataclass(frozen=True)
 class ResearchProfile:
-    """Effective profile identity and D1 settings supplied with a synthetic run."""
+    """Effective profile identity and D1 settings supplied with a research run."""
 
     name: str
     require_above_sma: bool
@@ -238,31 +241,73 @@ def _state_evidence(state):
 
 
 def _result(dataset, start, end, quantity_basis, observed_at, stage, model_versions, costs):
-    return dict(
+    model = start.model if isinstance(start, HistoricalState) else start
+    result = dict(
         kind="strategy_research", binding_eligible=False, stage=stage, contract_version=f"M2.14/{stage}/1",
         model_versions=model_versions,
         dataset_id=dataset.dataset_id, calendar=TRADING_VENUE, price_basis=PRICE_BASIS,
         quantity_basis=quantity_basis, instruments=None, end=str(end),
         observed_at=str(observed_at),
-        start_state=_state_evidence(start), costs=asdict(costs) if costs is not None else None,
+        start_state=_state_evidence(model), costs=asdict(costs) if costs is not None else None,
         events=[], daily=None, status="blocked", diagnostics=[],
     )
+    if isinstance(dataset, HistoricalDataset):
+        result.update(purpose="strategy_research", contract_version=f"M2.18e/{stage}/1",
+                      price_basis=HISTORICAL_PRICE_BASIS, point_in_time_verified=False,
+                      execution_basis="hypothetical_model_only")
+    if isinstance(start, HistoricalState):
+        result["start_state"].update(dataset_id=start.dataset_id, price_basis=start.price_basis,
+                                     quantity_basis=start.quantity_basis)
+    return result
 
 
-def _prepare_fixture(result, dataset, start, history_start, end, quantity_basis, observed_at):
+def _bind_history(result):
+    if result["price_basis"] == HISTORICAL_PRICE_BASIS:
+        identity = {key: result[key] for key in ("dataset_id", "quantity_basis", "price_basis",
+                                                 "purpose", "binding_eligible")}
+        for day in result["daily"]:
+            day.update(identity)
+            if day["booking"] and "state" in day["booking"]:
+                day["booking"]["state"].update(identity)
+        if result.get("final_state"):
+            result["final_state"].update(identity)
+
+
+def _prepare_fixture(result, dataset, snapshot, history_start, end, quantity_basis, observed_at, sectors=None):
+    start = snapshot.model if isinstance(snapshot, HistoricalState) else snapshot
     validate_model_observation_time(observed_at, start.as_of)
-    if start.currency != "USD" or quantity_basis != QUANTITY_BASIS:
+    historical = isinstance(dataset, HistoricalDataset)
+    expected = HISTORICAL_QUANTITY_BASIS if historical else QUANTITY_BASIS
+    if start.currency != "USD" or quantity_basis != expected:
         _fail("INCONSISTENT_RESEARCH_START_BASIS", start.as_of, "quantity_basis")
     if type(history_start) is not date or history_start > start.as_of:
         _fail("INVALID_RESEARCH_WINDOW", start.as_of, "history_start")
-    sessions, by_session, ids_by_ticker = _index_fixture(dataset, history_start, end)
-    result["instruments"] = dict(dataset.instruments)
+    if historical:
+        if type(end) is not date or end < start.as_of:
+            _fail("INVALID_RESEARCH_WINDOW", start.as_of, "end")
+        package, sessions, by_session, ids_by_ticker = prepare_history(
+            dataset, snapshot, history_start, end, observed_at, sectors)
+        sectors = package.sectors
+        review = dataset.review
+        result.update(instruments=ids_by_ticker.copy(), source=package.source,
+                      retrieved_at=package.retrieved_at.isoformat(), universe_as_of=package.universe_as_of.isoformat(),
+                      price_history_provenance=package.price_history_provenance,
+                      universe_provenance=package.universe_provenance, sector_history_verified=False,
+                      regime="^GSPC/provider_close", benchmark="SPY/adjusted_close",
+                      adjustment_review=dict(asdict(review), start=str(review.start), end=str(review.end)))
+        if _REGIME_TICKER in start.quantities:
+            _fail("RESEARCH_REGIME_IN_HOLDINGS", start.as_of, "quantities")
+    else:
+        if isinstance(snapshot, HistoricalState):
+            _fail("RESEARCH_STATE_DATASET_MISMATCH", start.as_of, "start_state")
+        sessions, by_session, ids_by_ticker = _index_fixture(dataset, history_start, end)
+        result["instruments"] = dict(dataset.instruments)
     if start.as_of not in by_session:
         _fail("INVALID_RESEARCH_WINDOW", start.as_of, "start_state")
     unknown = start.quantities.keys() - ids_by_ticker.keys()
     if unknown:
         _fail("UNKNOWN_RESEARCH_INSTRUMENT", start.as_of, "quantities", ticker=min(unknown))
-    return sessions, by_session, ids_by_ticker
+    return sessions, by_session, ids_by_ticker, start, sectors
 
 
 def _event_evidence(plan, execution_row):
@@ -281,18 +326,22 @@ def _record_failure(result, error):
         result["status"] = "pending"
 
 
-def compare_stage_a(dataset: SyntheticDataset, start: PortfolioState, *, end: date,
+def compare_stage_a(dataset: SyntheticDataset | HistoricalDataset, start: PortfolioState | HistoricalState, *, end: date,
                     quantity_basis: str, plans: Sequence[RebalancePlan], observed_at: datetime) -> dict:
     """Replay two models from one snapshot. Pending and blocked results have no NAV series."""
     result = _result(dataset, start, end, quantity_basis, observed_at, "A",
                      {"fixed_weight": "M1-fixed-weight/1", "weight_drift": "M1.80/1"}, _COSTS)
     try:
-        sessions, by_session, ids_by_ticker = _prepare_fixture(
-            result, dataset, start, start.as_of, end, quantity_basis, observed_at,
+        first = start.model.as_of if isinstance(start, HistoricalState) else start.as_of
+        sessions, by_session, ids_by_ticker, start, _ = _prepare_fixture(
+            result, dataset, start, first, end, quantity_basis, observed_at,
         )
+        if isinstance(dataset, HistoricalDataset):
+            ids_by_ticker.pop(_REGIME_TICKER)
         by_execution = _index_plans(plans, start.as_of, end, ids_by_ticker)
         result["events"] = [_event_evidence(plan, by_session[day]) for day, plan in by_execution.items()]
         result["daily"] = _compare(sessions, by_session, ids_by_ticker, by_execution, start, observed_at)
+        _bind_history(result)
     except DataQualityError as error:
         _record_failure(result, error)
     else:
@@ -416,7 +465,8 @@ def _replay_stage_b(events, days, by_session, ids_by_ticker, signals, state, obs
     return daily, _state_evidence(state)
 
 
-def run_stage_b(dataset: SyntheticDataset, start: PortfolioState, *, history_start: date, end: date,
+def run_stage_b(dataset: SyntheticDataset | HistoricalDataset, start: PortfolioState | HistoricalState, *,
+                history_start: date, end: date,
                 quantity_basis: str, observed_at: datetime, profile: ResearchProfile, params: CalcParams,
                 sectors: Mapping[str, str], costs: ModelCosts | None = None) -> dict:
     """Replay D6 signals and bookings. An explicit cost model overrides CalcParams fees/slippage."""
@@ -424,8 +474,8 @@ def run_stage_b(dataset: SyntheticDataset, start: PortfolioState, *, history_sta
                      {"weight_drift": "M1.80/1", "strategy": "M1-core/1"}, costs)
     result.update(history_start=str(history_start), profile=None, effective_parameters=None, final_state=None)
     try:
-        sessions, by_session, ids_by_ticker = _prepare_fixture(
-            result, dataset, start, history_start, end, quantity_basis, observed_at,
+        sessions, by_session, ids_by_ticker, start, sectors = _prepare_fixture(
+            result, dataset, start, history_start, end, quantity_basis, observed_at, sectors,
         )
         if _REGIME_TICKER in start.quantities:
             _fail("RESEARCH_REGIME_IN_HOLDINGS", start.as_of, "quantities", ticker=_REGIME_TICKER)
@@ -433,7 +483,7 @@ def run_stage_b(dataset: SyntheticDataset, start: PortfolioState, *, history_sta
                 or type(profile.require_above_sma) is not bool or profile.regime_below_action not in ("HOLD", "SELL")
                 or type(profile.regime_sma_days) is not int or profile.regime_sma_days < 1):
             _fail("INVALID_RESEARCH_PROFILE", start.as_of, "profile")
-        if params.adjusted is not False:
+        if params.adjusted is not isinstance(dataset, HistoricalDataset):
             _fail("INCONSISTENT_RESEARCH_PRICE_BASIS", start.as_of, "adjusted")
         if (params.rebalance not in ("weekly", "monthly") or _period_to_days(params.period) < 1
                 or params.dump_scores or params.dump_selection or params.dump_weights or params.dump_directory is not None
@@ -455,6 +505,7 @@ def run_stage_b(dataset: SyntheticDataset, start: PortfolioState, *, history_sta
             result["events"], days, by_session, ids_by_ticker, signals, start, observed_at,
             costs, params, profile, dict(sectors),
         )
+        _bind_history(result)
     except DataQualityError as error:
         _record_failure(result, error)
     else:
