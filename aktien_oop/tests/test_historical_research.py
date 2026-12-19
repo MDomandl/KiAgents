@@ -273,3 +273,85 @@ def test_held_or_execution_cannot_use_prefix(dataset, tmp_path):
 def test_reference_prefix_stays_strict(dataset, tmp_path, role, ticker):
     late = late_package(dataset, tmp_path, ticker, role=role)
     blocked(replay(replace(late, history_starts=None)), "PACKAGE_MISSING_PRICE")
+
+
+@pytest.fixture
+def reviewed(dataset, monkeypatch, tmp_path):
+    from aktien_oop import historical_research as history
+
+    dataset = late_package(dataset, tmp_path, count=300)
+    roles = history.EventRoles(date(2020, 10, 30), 1, 1, 1, 1, 3, ("MSFT",))
+    review = replace(dataset.review, roles=roles)
+    monkeypatch.setattr(history, "SP500_PILOT_ID", dataset.dataset_id)
+    monkeypatch.setattr(history, "SP500_REVIEW", review)
+    return replace(dataset, review=review, history_starts=replace(dataset.history_starts, evidence=review.evidence))
+
+
+def role_replay(dataset, holdings=None, day=date(2020, 10, 30), cash=10000, **changes):
+    state = HistoricalState(dataset.dataset_id, PortfolioState(day, "USD", cash, holdings or {}))
+    options = dict(history_start=FIRST, end=END, quantity_basis=HISTORICAL_QUANTITY_BASIS,
+                   observed_at=daily_bar_available_at(END), params=PARAMS, sectors=SECTORS,
+                   profile=research.ResearchProfile("fixture", True, "HOLD", 200))
+    return research.run_stage_b(dataset, state, **(options | changes))
+
+
+def test_parent_never_reaches_selection(reviewed, monkeypatch):
+    calculate = research.calculate_portfolio
+    inputs = []
+
+    def observe(universe, *args, **kwargs):
+        inputs.append(set(universe))
+        return calculate(universe, *args, **kwargs)
+
+    monkeypatch.setattr(research, "calculate_portfolio", observe)
+    result = role_replay(reviewed)
+    assert result["status"] == "qualified", result["diagnostics"]
+    assert inputs and all(names == set(SECTORS) - {"MSFT"} for names in inputs)
+    assert result["original_universe_size"] == len(SECTORS)
+    assert result["adjustment_review"]["roles"]["excluded_spinoff_parents"] == ("MSFT",)
+    event, = result["events"]
+    assert event["signal_as_of"] == "2020-10-30" and event["execution_date"] == "2020-11-02"
+    assert "MSFT" not in event["target_weights"]
+    json.dumps(result, allow_nan=False)
+
+
+def test_held_parent_and_injected_target_block(reviewed, monkeypatch):
+    blocked(role_replay(reviewed, {"MSFT": 2}), "UNRESOLVED_HELD_RESEARCH_EVENT")
+    monkeypatch.setattr(research, "calculate_portfolio", lambda *_a, **_kw: ({"MSFT": 1}, None))
+    blocked(role_replay(reviewed), "INVALID_RESEARCH_TARGET")
+
+
+def test_friction_control_rejects_parent_in_second_call(reviewed, monkeypatch):
+    calculate = research.calculate_portfolio
+    calls = []
+
+    def inject(universe, params, *args, **kwargs):
+        calls.append(params.friction_eps)
+        if len(calls) == 2:
+            return {"MSFT": 1}, None
+        return calculate(universe, params, *args, **kwargs)
+
+    monkeypatch.setattr(research, "calculate_portfolio", inject)
+    blocked(role_replay(reviewed, params=replace(PARAMS, friction_eps=0.1)), "INVALID_RESEARCH_TARGET")
+    assert calls == [0.1, 0.0]
+
+
+def test_pilot_cash_and_history_source(reviewed):
+    blocked(role_replay(reviewed, {"AAPL": 1}), "INVALID_RESEARCH_PILOT_CASH_START")
+    blocked(role_replay(reviewed, cash=9999), "INVALID_RESEARCH_PILOT_CASH_START")
+    for starts in (None, replace(reviewed.history_starts, evidence="unrelated")):
+        blocked(role_replay(replace(reviewed, history_starts=starts)), "INVALID_RESEARCH_HISTORY_START")
+
+
+def test_role_evidence_is_mandatory_and_exact(reviewed):
+    review = reviewed.review
+    for change in (dict(roles=None), dict(evidence="other"), dict(start=FIRST - timedelta(days=1)),
+                   dict(end=END + timedelta(days=1)), dict(roles=replace(review.roles, acquirer_only=2)),
+                   dict(roles=replace(review.roles, excluded_spinoff_parents=())),
+                   dict(roles=replace(review.roles, signal=END))):
+        blocked(role_replay(replace(reviewed, review=replace(review, **change))), "INVALID_RESEARCH_EVENT_ROLES")
+    blocked(role_replay(reviewed, day=START), "INVALID_RESEARCH_EVENT_ROLES")
+    blocked(role_replay(reviewed, history_start=START), "INVALID_RESEARCH_EVENT_ROLES")
+    blocked(role_replay(replace(reviewed, review=replace(review, dataset_id=OTHER))), "UNKNOWN_RESEARCH_EVENT_COVERAGE")
+    blocked(role_replay(replace(reviewed, review=replace(review, event_kinds=("unknown",)))), "UNSUPPORTED_RESEARCH_EVENT")
+    blocked(compare(reviewed), "INVALID_RESEARCH_EVENT_ROLES")

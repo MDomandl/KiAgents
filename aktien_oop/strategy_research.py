@@ -290,12 +290,19 @@ def _prepare_fixture(result, dataset, snapshot, history_start, end, quantity_bas
             dataset, snapshot, history_start, end, observed_at, sectors)
         sectors = package.sectors
         review = dataset.review
+        evidence = dict(asdict(review), start=str(review.start), end=str(review.end))
+        if review.roles is None:
+            evidence.pop("roles")
+        else:
+            evidence["roles"]["signal"] = str(review.roles.signal)
+            result["contract_version"] = f"M2.18h.3/{result['stage']}/1"
+            result["original_universe_size"] = len(package.universe)
         result.update(instruments=ids_by_ticker.copy(), source=package.source,
                       retrieved_at=package.retrieved_at.isoformat(), universe_as_of=package.universe_as_of.isoformat(),
                       price_history_provenance=package.price_history_provenance,
                       universe_provenance=package.universe_provenance, sector_history_verified=False,
                       regime="^GSPC/provider_close", benchmark="SPY/adjusted_close",
-                      adjustment_review=dict(asdict(review), start=str(review.start), end=str(review.end)))
+                      adjustment_review=evidence)
         if dataset.history_starts is not None:
             starts = dataset.history_starts
             result["history_starts"] = dict(dataset_id=starts.dataset_id, evidence=starts.evidence,
@@ -402,10 +409,13 @@ def _freeze_signal(timing, state, valuation, params, profile, sectors, by_sessio
         frame = _signal_frame(by_session, ids_by_ticker, timing, universe, effective.period)
 
         def calculate(at_signal):
-            return calculate_portfolio(
+            weights, scores = calculate_portfolio(
                 universe, at_signal, lambda *_: frame, lambda _: sectors,
                 prev_holdings=holdings, prev_weights=signal_weights,
             )
+            if isinstance(by_session[signal], _HistoricalClose) and weights.keys() - set(universe) - {"CASH"}:
+                _fail("INVALID_RESEARCH_TARGET", signal, "target_weights")
+            return weights, scores
 
         target, scores = calculate(effective)
         diagnostics.extend(scores.attrs.get("data_quality", ()))

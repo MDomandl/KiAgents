@@ -15,6 +15,20 @@ from .price_datastore import RESEARCH_PURPOSE, STRATEGY_ROLE, load_price_package
 
 HISTORICAL_PRICE_BASIS = "historical_adjusted_close_usd_per_model_unit"
 HISTORICAL_QUANTITY_BASIS = "dataset_model_unit"
+SP500_PILOT_ID = "sha256:4c4a9090b3e25eb457eafa65e7b45886a12371ac167f0d7304f8d303438ed180"
+
+
+@dataclass(frozen=True)
+class EventRoles:
+    """Counts of source rows by reviewed role, not separate model bookings."""
+
+    signal: date
+    adjusted_distributions: int
+    metadata_and_relations: int
+    acquirer_only: int
+    child_only: int
+    unresolved_parent_rows: int
+    excluded_spinoff_parents: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -29,6 +43,18 @@ class AdjustmentReview:
     coverage: str
     event_kinds: tuple[str, ...]
     treatment: str
+    roles: EventRoles | None = None
+
+
+# Exact external attestation reproduced by tools.check_complex_actions.
+# A different snapshot or signal needs a new review, never a generic event waiver.
+SP500_REVIEW = AdjustmentReview(
+    SP500_PILOT_ID, date(2018, 8, 1), date(2020, 11, 2),
+    "M2.18h.2 SHA256SUMS sha256:e0722134567a4ae5b1bafd8a0959c35fce87aa1fdc8ef66ace6577405974ad11",
+    "USD", "complete", ("dividend", "split"), "included_in_adjusted_close_only",
+    EventRoles(date(2020, 10, 30), 3637, 267, 244, 9, 42,
+               ("DD", "FMC", "FTV", "GE", "HON", "HSIC", "HWM", "OXY", "RTX", "TT", "VFC")),
+)
 
 
 @dataclass(frozen=True)
@@ -112,6 +138,20 @@ def prepare_history(dataset, state, first, end, observed_at, sectors):
     if (review.treatment != "included_in_adjusted_close_only"
             or any(kind not in ("dividend", "split") for kind in review.event_kinds)):
         fail("UNSUPPORTED_RESEARCH_EVENT", "review")
+    excluded = ()
+    if dataset.dataset_id == SP500_PILOT_ID or review.roles is not None:
+        if (type(review) is not AdjustmentReview or type(review.roles) is not EventRoles
+                or review != SP500_REVIEW or first != review.start or end != review.end
+                or state.model.as_of != review.roles.signal):
+            fail("INVALID_RESEARCH_EVENT_ROLES", "review")
+        excluded = review.roles.excluded_spinoff_parents
+        if state.model.quantities.keys() & set(excluded):
+            fail("UNRESOLVED_HELD_RESEARCH_EVENT", "quantities")
+        if state.model.quantities or state.model.cash != 10000:
+            fail("INVALID_RESEARCH_PILOT_CASH_START", "start_state")
+        if (type(dataset.history_starts) is not HistoryStartReview
+                or dataset.history_starts.evidence != review.evidence):
+            fail("INVALID_RESEARCH_HISTORY_START", "history_starts")
     package = load_price_package(dataset.package_dir, expected_dataset_id=dataset.dataset_id)
     if package.universe_as_of > state.model.as_of:
         fail("RESEARCH_FUTURE_UNIVERSE", "universe_as_of")
@@ -136,4 +176,4 @@ def prepare_history(dataset, state, first, end, observed_at, sectors):
     rows = {day: _HistoricalClose(day, daily_bar_available_at(day),
                                   {k: v for k, v in values.items() if not isnan(v)})
             for day, values in zip(sessions, prices.to_dict("records"), strict=True)}
-    return package, sessions, rows, {name: name for name in prices.columns}
+    return package, sessions, rows, {name: name for name in prices.columns if name not in excluded}
