@@ -2,8 +2,10 @@
 
 from dataclasses import replace
 from datetime import date, timedelta
+import gzip
 import json
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
@@ -12,7 +14,8 @@ import pytest
 from aktien_oop import strategy_research as research
 from aktien_oop.core_calc import CalcParams
 from aktien_oop.historical_research import (
-    AdjustmentReview, HistoricalDataset, HistoricalState, HISTORICAL_PRICE_BASIS, HISTORICAL_QUANTITY_BASIS,
+    AdjustmentReview, HistoricalDataset, HistoricalState, HistoryStartReview, HISTORICAL_PRICE_BASIS,
+    HISTORICAL_QUANTITY_BASIS,
 )
 from aktien_oop.market_data_validation import DataQualityError, daily_bar_available_at
 from aktien_oop.portfolio_accounting import PortfolioState, RebalancePlan
@@ -159,7 +162,6 @@ def test_gates(dataset):
 
 @pytest.mark.parametrize("role", ["strategy_close", "benchmark_close", "regime_close"])
 def test_wrong_role_basis_even_with_valid_pin(dataset, role, tmp_path):
-    from shutil import copytree
     path = copytree(dataset.package_dir, tmp_path / "copy")
     manifest = path / "manifest.json"
     values = json.loads(manifest.read_bytes())
@@ -179,3 +181,95 @@ def test_noncanonical_names_cannot_collapse_into_one_model_holding(dataset, tmp_
     key, _, _ = pilot.build(tmp_path, path)
     ambiguous = HistoricalDataset(path, key, replace(dataset.review, dataset_id=key))
     blocked(compare(ambiguous), "INVALID_RESEARCH_INSTRUMENT")
+
+
+def late_package(dataset, root, ticker="AAPL", count=260, gap=None, role="strategy_close"):
+    """Keep count observations through signal, plus execution. Re-pin every file change."""
+    path = copytree(dataset.package_dir, root / "late")
+    file = path / f"prices-{role}.csv.gz"
+    header, *rows = [line.split(",") for line in gzip.decompress(file.read_bytes()).decode().splitlines()]
+    col = header.index(ticker)
+    first = len(rows) - 1 - count
+    for row in rows[:first]:
+        row[col] = ""
+    if gap is not None:
+        rows[gap][col] = ""
+    file.write_bytes(gzip.compress(pilot.csv_bytes([header, *rows]), mtime=0))
+    manifest = path / "manifest.json"
+    values = json.loads(manifest.read_bytes())
+    values["sha256"][file.name] = pilot.digest(file.read_bytes())
+    key = values["dataset_id"] = compute_dataset_id(values)
+    manifest.write_bytes(pilot.json_bytes(values))
+    starts = HistoryStartReview(key, "fixture firstpricedate", {ticker: date.fromisoformat(rows[first][0])})
+    return HistoricalDataset(path, key, replace(dataset.review, dataset_id=key), history_starts=starts)
+
+
+@pytest.mark.parametrize("count", [259, 260])
+def test_history_boundary(dataset, tmp_path, count):
+    late = late_package(dataset, tmp_path, "MSFT", count)
+    package = pilot.load_price_package(late.package_dir, expected_dataset_id=late.dataset_id)
+    with pytest.raises(DataQualityError, match="PACKAGE_MISSING_PRICE"):
+        package.read_prices(role="strategy_close", price_basis="adjusted_close", tickers=("MSFT",),
+                            start=FIRST, end=END, observed_at=daily_bar_available_at(END))
+    blocked(replay(replace(late, history_starts=None)), "PACKAGE_MISSING_PRICE")
+    result = replay(late, params=replace(PARAMS, period="800d", min_history_days=260))
+    assert result["status"] == "qualified", result["diagnostics"]
+    assert set(result["instruments"]) == set(pilot.SYMBOLS) | {"^GSPC"}
+    assert result["history_starts"]["dataset_id"] == late.dataset_id
+    event, = result["events"]
+    exclusions = [d for d in event["signal_diagnostics"] if d["severity"] == "exclusion"]
+    assert [(d["ticker"], d["required_rows"]) for d in exclusions] == ([("MSFT", 260)] if count < 260 else [])
+    if count < 260:
+        assert "MSFT" not in event["target_weights"]
+    json.dumps(result, allow_nan=False)
+
+
+def test_history_evidence_and_d6(dataset, tmp_path):
+    late = late_package(dataset, tmp_path)
+    first = late.history_starts.first_prices["AAPL"]
+    for change in (dict(dataset_id=OTHER), dict(evidence=" "), dict(first_prices={"SPY": first}),
+                   dict(first_prices={"AAPL": first + timedelta(days=1)}),
+                   dict(first_prices={"AAPL": first - timedelta(days=1)})):
+        blocked(replay(replace(late, history_starts=replace(late.history_starts, **change))),
+                "INVALID_RESEARCH_HISTORY_START")
+    blocked(replay(late, observed_at=daily_bar_available_at(END) - timedelta(seconds=1)),
+            "PACKAGE_CLOSE_NOT_YET_AVAILABLE")
+    blocked(replay(replace(late, review=None)), "UNKNOWN_RESEARCH_EVENT_COVERAGE")
+
+
+def test_held_short_history_blocks_even_with_current_price(dataset, tmp_path):
+    late = late_package(dataset, tmp_path, count=259)
+    assert compare(late)["status"] == "qualified"
+    result = replay(late, params=replace(PARAMS, period="800d", min_history_days=260))
+    blocked(result, "NONFINITE_PRICE")
+    issue = result["diagnostics"][0]
+    assert (issue["severity"], issue["ticker"], issue["required_rows"]) == ("blocking", "AAPL", 260)
+    assert result["final_state"] is None
+
+
+def test_first_price_evidence_is_frozen(dataset):
+    supplied = {"AAPL": START}
+    review = HistoryStartReview(dataset.dataset_id, "fixture", supplied)
+    supplied.clear()
+    assert review.first_prices == {"AAPL": START}
+    with pytest.raises(TypeError):
+        review.first_prices["AAPL"] = END
+
+
+@pytest.mark.parametrize("gap", [-150, -2, -1])
+def test_review_does_not_cover_later_gaps(dataset, tmp_path, gap):
+    blocked(replay(late_package(dataset, tmp_path, gap=gap)), "PACKAGE_MISSING_PRICE")
+
+
+def test_held_or_execution_cannot_use_prefix(dataset, tmp_path):
+    late = late_package(dataset, tmp_path, count=0)
+    blocked(compare(late), "MISSING_RESEARCH_PRICE")
+    cash = HistoricalState(late.dataset_id, PortfolioState(START, "USD", 4000, {}))
+    blocked(compare(late, cash, plans=[RebalancePlan(START, "PROCEED", {"AAPL": 1})]),
+            "MISSING_RESEARCH_PRICE")
+
+
+@pytest.mark.parametrize("role,ticker", [("benchmark_close", "SPY"), ("regime_close", "^GSPC")])
+def test_reference_prefix_stays_strict(dataset, tmp_path, role, ticker):
+    late = late_package(dataset, tmp_path, ticker, role=role)
+    blocked(replay(replace(late, history_starts=None)), "PACKAGE_MISSING_PRICE")

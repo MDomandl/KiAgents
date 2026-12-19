@@ -54,6 +54,16 @@ def replace_close(dataset, day, **changes):
                                         for row in dataset.closes))
 
 
+def test_synthetic_warmup_stays_strict_outside_required_tail(synthetic):
+    first = synthetic.closes[0]
+    assert first.session == HISTORY_START
+    result = run(replace_close(synthetic, HISTORY_START, prices={"a": first.prices["a"]}))
+    assert result["status"] == "blocked" and result["daily"] is result["final_state"] is None
+    issue = result["diagnostics"][0]
+    assert (issue["code"], issue["ticker"], issue["as_of"]) == (
+        "MISSING_RESEARCH_PRICE", "BBB", HISTORY_START.isoformat())
+
+
 def test_real_core_signal_friction_and_d4_costs(synthetic, monkeypatch):
     real_core = research.calculate_portfolio
     calls = []

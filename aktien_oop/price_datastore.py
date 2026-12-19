@@ -105,6 +105,11 @@ class PricePackage:
     def read_prices(self, *, role: str, price_basis: str, tickers: Sequence[str],
                     start: date, end: date, observed_at: datetime) -> PriceWindow:
         """Return required prices for an inclusive date window, subject to D6."""
+        return self._read_prices(role=role, price_basis=price_basis, tickers=tickers, start=start,
+                                 end=end, observed_at=observed_at, history_starts={})
+
+    def _read_prices(self, *, role, price_basis, tickers, start, end, observed_at,
+                     history_starts: Mapping[str, date]) -> PriceWindow:
         series = self._series.get(role) if isinstance(role, str) else None
         if series is None:
             _fail("PACKAGE_UNKNOWN_ROLE", "role", role=role)
@@ -124,7 +129,15 @@ class PricePackage:
         prices = series.prices.loc[pd.Timestamp(start):pd.Timestamp(end), list(names)]
         if not prices.empty and observed_at < daily_bar_available_at(prices.index[-1], series.market_timezone):
             _fail("PACKAGE_CLOSE_NOT_YET_AVAILABLE", "observed_at", role=role, session=prices.index[-1])
-        missing_rows, missing_cols = prices.isna().to_numpy().nonzero()
+        missing = prices.isna()
+        for ticker, first in history_starts.items():
+            # Check the package prefix, even when the requested slice starts later.
+            if (role != STRATEGY_ROLE or ticker not in names or type(first) is not date
+                    or not series.prices.index[0].date() < first <= end
+                    or series.prices.loc[:pd.Timestamp(end), ticker].first_valid_index() != pd.Timestamp(first)):
+                _fail("INVALID_RESEARCH_HISTORY_START", "first", role=role, ticker=ticker)
+            missing.loc[prices.index < pd.Timestamp(first), ticker] = False
+        missing_rows, missing_cols = missing.to_numpy().nonzero()
         if len(missing_rows):
             _fail("PACKAGE_MISSING_PRICE", "price", role=role,
                   ticker=names[missing_cols[0]], session=prices.index[missing_rows[0]])

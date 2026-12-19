@@ -14,7 +14,8 @@ from .core_calc import (
 )
 from .data_client import decide_regime, regime_above_sma
 from .historical_research import (
-    HISTORICAL_PRICE_BASIS, HISTORICAL_QUANTITY_BASIS, HistoricalDataset, HistoricalState, prepare_history,
+    HISTORICAL_PRICE_BASIS, HISTORICAL_QUANTITY_BASIS, HistoricalDataset, HistoricalState, _HistoricalClose,
+    prepare_history,
 )
 from .market_data_validation import (
     DataQualityError, TRADING_VENUE, daily_bar_available_at, quality_issue, trading_calendar,
@@ -295,6 +296,10 @@ def _prepare_fixture(result, dataset, snapshot, history_start, end, quantity_bas
                       universe_provenance=package.universe_provenance, sector_history_verified=False,
                       regime="^GSPC/provider_close", benchmark="SPY/adjusted_close",
                       adjustment_review=dict(asdict(review), start=str(review.start), end=str(review.end)))
+        if dataset.history_starts is not None:
+            starts = dataset.history_starts
+            result["history_starts"] = dict(dataset_id=starts.dataset_id, evidence=starts.evidence,
+                                           first_prices={k: str(v) for k, v in starts.first_prices.items()})
         if _REGIME_TICKER in start.quantities:
             _fail("RESEARCH_REGIME_IN_HOLDINGS", start.as_of, "quantities")
     else:
@@ -361,8 +366,13 @@ def _signal_frame(by_session, ids_by_ticker, timing, tickers, period):
         if row.available_at > timing.decision_time:
             _fail("RESEARCH_SIGNAL_PRICE_UNAVAILABLE_AT_DECISION", day, "available_at",
                   signal_as_of=signal.isoformat(), available_at=row.available_at.isoformat())
-        rows[day] = dict(_model_close(row, ids_by_ticker, tickers).prices)
-    frame = pd.DataFrame.from_dict(rows, orient="index", columns=tickers)
+        # Only the historical reader can omit verified pre-history. Keep every
+        # session and column for core validation, including entirely empty rows.
+        required = tickers
+        if isinstance(row, _HistoricalClose):
+            required = [t for t in tickers if ids_by_ticker[t] in row.prices]
+        rows[day] = dict(_model_close(row, ids_by_ticker, required).prices)
+    frame = pd.DataFrame(list(rows.values()), index=list(rows), columns=tickers)
     return frame.set_axis(pd.DatetimeIndex(frame.index))
 
 

@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from math import isnan
 from pathlib import Path
+from types import MappingProxyType
 from typing import Mapping
 
 from .config import normalize_ticker
@@ -30,12 +32,26 @@ class AdjustmentReview:
 
 
 @dataclass(frozen=True)
+class HistoryStartReview:
+    """External first-price evidence for late starters only, never inferred from blanks."""
+
+    dataset_id: str
+    evidence: str
+    first_prices: Mapping[str, date]
+
+    def __post_init__(self):
+        if isinstance(self.first_prices, Mapping):
+            object.__setattr__(self, "first_prices", MappingProxyType(dict(self.first_prices)))
+
+
+@dataclass(frozen=True)
 class HistoricalDataset:
     package_dir: Path
     dataset_id: str
     review: AdjustmentReview | None
     purpose: str = RESEARCH_PURPOSE
     binding_eligible: bool = False
+    history_starts: HistoryStartReview | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +73,20 @@ class _HistoricalClose:
     available_at: datetime
     prices: Mapping[str, float]
     currency: str = "USD"
+
+
+def read_strategy_history(package, review, first, end, observed_at):
+    """Price-only qualification. Does not release the universe or corporate actions."""
+    starts = {}
+    if review is not None:
+        if (not isinstance(review, HistoryStartReview) or review.dataset_id != package.dataset_id
+                or not isinstance(review.evidence, str) or not review.evidence.strip()
+                or not isinstance(review.first_prices, Mapping) or not review.first_prices):
+            raise DataQualityError([quality_issue("INVALID_RESEARCH_HISTORY_START", first,
+                                                  "strategy_research", field="history_starts")])
+        starts = review.first_prices
+    return package._read_prices(role=STRATEGY_ROLE, price_basis="adjusted_close", tickers=package.universe,
+                                start=first, end=end, observed_at=observed_at, history_starts=starts).prices
 
 
 def prepare_history(dataset, state, first, end, observed_at, sectors):
@@ -97,12 +127,13 @@ def prepare_history(dataset, state, first, end, observed_at, sectors):
             fail("INVALID_RESEARCH_CALENDAR", role)
         return window.prices
 
-    prices = read(STRATEGY_ROLE, "adjusted_close", package.universe)
+    prices = read_strategy_history(package, dataset.history_starts, first, end, observed_at)
     prices["^GSPC"] = read("regime_close", "provider_close", ("^GSPC",))["^GSPC"]
     read("benchmark_close", "adjusted_close", ("SPY",))
     sessions = tuple(prices.index.date)
     if not sessions or sessions[0] != first or sessions[-1] != end:
         fail("INVALID_RESEARCH_WINDOW", "sessions")
-    rows = {day: _HistoricalClose(day, daily_bar_available_at(day), values)
+    rows = {day: _HistoricalClose(day, daily_bar_available_at(day),
+                                  {k: v for k, v in values.items() if not isnan(v)})
             for day, values in zip(sessions, prices.to_dict("records"), strict=True)}
     return package, sessions, rows, {name: name for name in prices.columns}
