@@ -1,0 +1,170 @@
+"""Artificial data only. Exercise the fixed sequence through the research entry point."""
+from dataclasses import replace
+from datetime import date
+import json
+
+import pandas as pd
+import pytest
+
+from aktien_oop import historical_research as history, strategy_research as research
+from aktien_oop.core_calc import CalcParams
+from aktien_oop.market_data_validation import daily_bar_available_at, trading_calendar
+from aktien_oop.portfolio_accounting import PortfolioState
+from aktien_oop.tools import build_sp500_sequence as builder
+from aktien_oop.tools import sharadar_pilot as p
+
+
+START = date(2020, 10, 30)
+END = date(2021, 1, 4)
+PARAMS = CalcParams("", "800d", True, 63, 10, rebalance="monthly", friction_eps=0)
+NAMES = {"AIV", "TSLA", "PFE", "VTRS", "NEW"}
+
+
+def fixture_dataset(tmp_path, monkeypatch, spins):
+    days = list(trading_calendar("XNYS", p.START, builder.END, "test")
+                .sessions_in_range(p.START, builder.END).strftime("%Y-%m-%d"))
+    bars = {t: {d: (10, 10) for d in days if t != "NEW" or d >= "2020-09-24"}
+            for t in NAMES | {"SPY", "^GSPC"}}
+    proofs = {}
+    for i, (signal, _) in enumerate(builder.DATES):
+        members = NAMES - ({"TSLA"} if i < 2 else {"AIV"})
+        proofs[signal] = [p.digest(p.json_bytes(sorted(members))), str(i) * 64, i]
+    proof = p.json_bytes(dict(signals=proofs, late={"NEW": "2020-09-24"}, spins=spins,
+                              changes=[("2020-12-21", "added", "TSLA"), ("2020-12-21", "removed", "AIV")]))
+    key, files = builder.package_files({t: {"sector": "test"} for t in NAMES}, days, bars, p.digest(proof))
+    files["sequence.json"] = proof
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    for module in (history, research):
+        monkeypatch.setattr(module, "SEQUENCE_ID", key)
+    monkeypatch.setattr(history, "SEQUENCE_HASH", p.digest(proof))
+    monkeypatch.setattr(history, "SEQUENCE_REVIEW", replace(history.SEQUENCE_REVIEW, dataset_id=key,
+                                                          evidence=p.digest(proof)))
+    return history.sequence_dataset(tmp_path)
+
+
+def replay(dataset, monkeypatch, targets, **options):
+    calls = []
+
+    def calculate(universe, params, prices, sectors, **previous):
+        frame = prices()
+        assert set(universe) == set(frame) == set(sectors(None))
+        assert str(frame.index[-1].date()) == params.as_of
+        calls.append((set(universe), previous["prev_holdings"]))
+        return {targets[len(calls) - 1]: 1.0}, pd.Series(dtype=float)
+
+    monkeypatch.setattr(research, "calculate_portfolio", calculate)
+    state = history.HistoricalState(dataset.dataset_id, PortfolioState(START, "USD", 10000, {}))
+    args = dict(history_start=date.fromisoformat(p.START), end=END, observed_at=daily_bar_available_at(END),
+                quantity_basis=history.HISTORICAL_QUANTITY_BASIS, params=PARAMS, sectors=None,
+                profile=research.ResearchProfile("fixture", False, "HOLD", 200))
+    return research.run_stage_b(dataset, state, **(args | options)), calls
+
+
+SPINS = [("PFE", "2020-11-17"), ("AIV", "2020-12-15")]
+
+
+def test_sequence_signal_inputs_and_confirmed_state(tmp_path, monkeypatch):
+    dataset = fixture_dataset(tmp_path, monkeypatch, SPINS)
+    result, calls = replay(dataset, monkeypatch, ["VTRS", "VTRS", "TSLA"])
+    assert result["status"] == "qualified", result["diagnostics"]
+    assert calls == [(NAMES - {"TSLA"}, []), (NAMES - {"TSLA", "PFE"}, ["VTRS"]),
+                     (NAMES - {"AIV", "PFE"}, ["VTRS"])]
+    assert [e["universe"]["action_rows"] for e in result["events"]] == [0, 1, 2]
+    assert [(e["signal_as_of"], e["execution_date"]) for e in result["events"]] == list(builder.DATES)
+    assert result["final_state"]["dataset_id"] == dataset.dataset_id
+    assert set(result["daily"][-1]["model_quantities"]) == {"TSLA"}
+    assert result["point_in_time_verified"] is result["binding_eligible"] is False
+
+
+@pytest.mark.parametrize("ticker,spins,day,code", [
+    ("PFE", SPINS, "2020-11-17", "UNRESOLVED_HELD_RESEARCH_EVENT"),
+    ("AIV", SPINS, "2020-12-15", "UNRESOLVED_HELD_RESEARCH_EVENT"),
+    ("AIV", [], "2020-12-21", "RESEARCH_MEMBERSHIP_EXIT"),
+    ("VTRS", [("VTRS", "2020-11-02")], "2020-11-02", "UNRESOLVED_HELD_RESEARCH_EVENT"),
+])
+def test_stop_before_mark_or_booking(tmp_path, monkeypatch, ticker, spins, day, code):
+    dataset = fixture_dataset(tmp_path, monkeypatch, spins)
+    original = research._model_close
+
+    def before_boundary(row, *args):
+        assert str(row.session) < day
+        return original(row, *args)
+
+    monkeypatch.setattr(research, "_model_close", before_boundary)
+    result, _ = replay(dataset, monkeypatch, [ticker] * 3)
+    assert result["status"] == "blocked" and result["daily"] is result["final_state"] is None
+    issue = result["diagnostics"][0]
+    assert (issue["code"], issue["as_of"], issue["ticker"]) == (code, day, ticker)
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("proof", "PACKAGE_HASH_MISMATCH"), ("review", "INVALID_RESEARCH_SEQUENCE"),
+    ("starts", "INVALID_RESEARCH_HISTORY_START"), ("weekly", "INVALID_RESEARCH_SEQUENCE"),
+    ("future", "INVALID_RESEARCH_TARGET"),
+])
+def test_sequence_binding(tmp_path, monkeypatch, fault, code):
+    dataset = fixture_dataset(tmp_path, monkeypatch, SPINS)
+    params = PARAMS
+    if fault == "proof":
+        (tmp_path / "sequence.json").write_bytes(b"{}")
+    elif fault == "review":
+        dataset = replace(dataset, review=replace(dataset.review, evidence="unbound"))
+    elif fault == "starts":
+        dataset = replace(dataset, history_starts=None)
+    elif fault == "weekly":
+        params = replace(params, rebalance="weekly")
+    result, _ = replay(dataset, monkeypatch, ["TSLA"], params=params)
+    assert result["status"] == "blocked" and result["diagnostics"][0]["code"] == code
+
+
+def test_vendor_identity_requires_paired_alias_and_price_bridge():
+    meta = {"VTRS": {"permaticker": "168145", "relatedtickers": "MYL"}}
+    bars = {"VTRS": {"2020-11-16": 10, "2020-11-17": 11}}
+    events = [("2020-11-17", "tickerchangefrom", "VTRS", "MYL", ""),
+              ("2020-11-17", "tickerchangeto", "VTRS", "VTRS", ""),
+              ("2020-11-17", "spunofffrom", "VTRS", "PFE", "0.124079")]
+    builder.check_identity(meta, events, bars)
+    with pytest.raises(ValueError, match="links"):
+        builder.check_identity(meta, events[1:], bars)
+    with pytest.raises(ValueError, match="identity"):
+        builder.check_identity(meta | {"MYL": meta["VTRS"]}, events, bars)
+    with pytest.raises(ValueError, match="bridge"):
+        builder.check_identity(meta, events, {"VTRS": {}})
+
+
+@pytest.mark.parametrize("keep_source", [True, False])
+def test_rehashed_union_cannot_reuse_sequence_attestation(tmp_path, monkeypatch, keep_source):
+    dataset = fixture_dataset(tmp_path, monkeypatch, SPINS)
+    universe = tmp_path / "universe.json"
+    universe.write_bytes(p.json_bytes(dict(as_of=str(START), tickers=sorted(NAMES))))
+    manifest = tmp_path / "manifest.json"
+    contents = json.loads(manifest.read_bytes())
+    contents["sha256"]["universe.json"] = p.digest(universe.read_bytes())
+    if not keep_source:
+        contents["source"] = "fixture"
+    key = contents["dataset_id"] = p.compute_dataset_id(contents)
+    manifest.write_bytes(p.json_bytes(contents))
+    review = replace(dataset.review, dataset_id=key, evidence="generic" if keep_source else dataset.review.evidence)
+    dataset = replace(dataset, dataset_id=key, review=review,
+                      history_starts=replace(dataset.history_starts, dataset_id=key))
+    result, calls = replay(dataset, monkeypatch, ["TSLA"] * 3)
+    assert not calls and result["status"] == "blocked"
+    assert result["diagnostics"][0]["code"] == "INVALID_RESEARCH_SEQUENCE"
+
+
+def test_membership_replay_requires_december_reconciliation(monkeypatch):
+    baseline = {str(i) for i in range(504)} | {"AIV"}
+    anchor = [dict(date=p.SNAPSHOT, action="historical", ticker=t) for t in baseline]
+    changes = [dict(date="2020-12-21", action="removed", ticker="AIV"),
+               dict(date="2020-12-21", action="added", ticker="TSLA")]
+    december = [dict(date="2020-12-31", action="historical", ticker=t)
+                for t in baseline - {"AIV"} | {"TSLA"}]
+    rows = anchor + changes + december
+    monkeypatch.setattr(p, "rows", lambda *_: rows)
+    views, _ = builder.snapshots(None, baseline)
+    assert views["2020-11-30"] == baseline
+    assert views["2020-12-31"] == baseline - {"AIV"} | {"TSLA"}
+    for rows in (anchor + changes, anchor + december, anchor + changes * 2 + december):
+        with pytest.raises(ValueError):
+            builder.snapshots(None, baseline)

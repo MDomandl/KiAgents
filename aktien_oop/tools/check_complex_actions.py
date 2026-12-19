@@ -93,7 +93,7 @@ def check_return(prev, now, cash, split):
     return 10000 * (w/y - (u+cash)/x)
 
 
-def identities(changes, names, events):
+def identities(changes, names, events, *, end=p.END):
     # Later metadata explains vendor labels only. Never feed these aliases into a signal.
     # Keep raw symbols (including punctuation) through every link.
     current = {t: t for t, d in changes}
@@ -103,7 +103,7 @@ def identities(changes, names, events):
         if pair.get("tickerchangeto") != current[t] or not pair.get("tickerchangefrom"):
             raise ValueError(f"Broken alias chain: {t} {d}")
         current[t] = pair["tickerchangefrom"]
-        if d > p.END:
+        if d > end:
             if t in names:
                 after.add(t)
         else:

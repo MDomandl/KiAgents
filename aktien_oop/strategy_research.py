@@ -15,7 +15,7 @@ from .core_calc import (
 from .data_client import decide_regime, regime_above_sma
 from .historical_research import (
     HISTORICAL_PRICE_BASIS, HISTORICAL_QUANTITY_BASIS, HistoricalDataset, HistoricalState, _HistoricalClose,
-    prepare_history,
+    SEQUENCE_DATES, SEQUENCE_ID, prepare_history,
 )
 from .market_data_validation import (
     DataQualityError, TRADING_VENUE, daily_bar_available_at, quality_issue, trading_calendar,
@@ -303,6 +303,8 @@ def _prepare_fixture(result, dataset, snapshot, history_start, end, quantity_bas
                       universe_provenance=package.universe_provenance, sector_history_verified=False,
                       regime="^GSPC/provider_close", benchmark="SPY/adjusted_close",
                       adjustment_review=evidence)
+        if dataset.dataset_id == SEQUENCE_ID:
+            result.update(contract_version="M2.18i.1/B/1", union_size=len(package.universe))
         if dataset.history_starts is not None:
             starts = dataset.history_starts
             result["history_starts"] = dict(dataset_id=starts.dataset_id, evidence=starts.evidence,
@@ -404,8 +406,11 @@ def _freeze_signal(timing, state, valuation, params, profile, sectors, by_sessio
     target = {}
     friction = None
     diagnostics = list(getattr(gate, "regime_diagnostics", ()))
+    view = getattr(by_session[signal], "universe", None)
     if action == "PROCEED":
-        universe = sorted(ids_by_ticker.keys() - {_REGIME_TICKER})
+        universe = sorted(view.members - view.unresolved if view else ids_by_ticker.keys() - {_REGIME_TICKER})
+        if view:
+            sectors = {t: sectors[t] for t in universe}
         frame = _signal_frame(by_session, ids_by_ticker, timing, universe, effective.period)
 
         def calculate(at_signal):
@@ -429,6 +434,11 @@ def _freeze_signal(timing, state, valuation, params, profile, sectors, by_sessio
     evidence = _event_evidence(plan, by_session.get(plan.event_id[1]))
     evidence.update(execution_status="pending", signal_weights=signal_weights, signal_holdings=holdings,
                     regime_reason=regime["reason"], friction=friction, signal_diagnostics=diagnostics)
+    if view:
+        membership, actions, count = view.signal_proof
+        evidence["universe"] = dict(members=len(view.members), membership_sha256=membership,
+                                    actions_sha256=actions, action_rows=count,
+                                    excluded_parents=sorted(view.members & view.unresolved))
     return plan, evidence
 
 
@@ -445,6 +455,8 @@ def _replay_stage_b(events, days, by_session, ids_by_ticker, signals, state, obs
         if execute:
             plan, evidence = pending
             required.update(ticker for ticker, weight in plan.target_weights.items() if ticker != "CASH" and weight > 0)
+        if isinstance(row, _HistoricalClose) and row.universe:
+            row.universe.check_positions(day, required)
         close = _model_close(row, ids_by_ticker, required)
         booking_details = None
         if execute:
@@ -520,6 +532,9 @@ def run_stage_b(dataset: SyntheticDataset | HistoricalDataset, start: PortfolioS
         calendar = trading_calendar(TRADING_VENUE, start.as_of, end, "strategy_research")
         signal_days = scheduled_signal_days(calendar, pd.Timestamp(start.as_of), pd.Timestamp(end), params.rebalance)
         signals = {day.date(): rebalance_time(calendar, day) for day in signal_days}
+        if isinstance(dataset, HistoricalDataset) and dataset.dataset_id == SEQUENCE_ID:
+            if tuple((day, timing.execution_date.date()) for day, timing in signals.items()) != SEQUENCE_DATES:
+                _fail("INVALID_RESEARCH_SEQUENCE", start.as_of, "rebalance")
         days = [day for day in sessions if day >= start.as_of]
         result["daily"], result["final_state"] = _replay_stage_b(
             result["events"], days, by_session, ids_by_ticker, signals, start, observed_at,

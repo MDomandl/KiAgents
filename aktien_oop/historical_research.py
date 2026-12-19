@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from hashlib import sha256
+import json
 from math import isnan
 from pathlib import Path
 from types import MappingProxyType
@@ -10,7 +12,7 @@ from typing import Mapping
 from .config import normalize_ticker
 from .market_data_validation import DataQualityError, TRADING_VENUE, daily_bar_available_at, quality_issue
 from .portfolio_accounting import PortfolioState
-from .price_datastore import RESEARCH_PURPOSE, STRATEGY_ROLE, load_price_package
+from .price_datastore import RESEARCH_PURPOSE, STRATEGY_ROLE, _local_directory, _verified_file, load_price_package
 
 
 HISTORICAL_PRICE_BASIS = "historical_adjusted_close_usd_per_model_unit"
@@ -93,12 +95,68 @@ class HistoricalState:
                                                   field="start_state")])
 
 
+SEQUENCE_ID = "sha256:0d54f7bbd628a2dc5166b822651907fec2b3861ad6c12bc943b9bd59477a0d04"
+SEQUENCE_HASH = "abb7cb2910857513cd5026256ad6d96c2feae75ce321b593ee78a770bf412c62"
+SEQUENCE_REVIEW = AdjustmentReview(
+    SEQUENCE_ID, date(2018, 8, 1), date(2021, 1, 4), f"M2.18i.1 sequence.json sha256:{SEQUENCE_HASH}",
+    "USD", "complete", ("dividend", "split"), "included_in_adjusted_close_only",
+)
+SEQUENCE_DATES = ((date(2020, 10, 30), date(2020, 11, 2)),
+                  (date(2020, 11, 30), date(2020, 12, 1)),
+                  (date(2020, 12, 31), date(2021, 1, 4)))
+
+
+@dataclass(frozen=True)
+class SessionUniverse:
+    members: frozenset[str]
+    unresolved: frozenset[str]
+    signal_proof: tuple[str, str, int] | None
+
+    def check_positions(self, day, required):
+        for invalid, code in ((required - self.members, "RESEARCH_MEMBERSHIP_EXIT"),
+                              (required & self.unresolved, "UNRESOLVED_HELD_RESEARCH_EVENT")):
+            if invalid:
+                raise DataQualityError([quality_issue(code, day, "strategy_research", ticker=min(invalid))])
+
+
+def _sequence_evidence(path):
+    with _local_directory(path) as directory:
+        return json.loads(_verified_file(directory, "sequence.json", {"sequence.json": SEQUENCE_HASH}))
+
+
+def _sequence_starts(evidence):
+    return HistoryStartReview(SEQUENCE_ID, SEQUENCE_REVIEW.evidence,
+                              {t: date.fromisoformat(d) for t, d in evidence["late"].items()})
+
+
+def sequence_dataset(path):
+    """Fixed three-signal V1 union. Read the bound proof again on every preparation."""
+    return HistoricalDataset(path, SEQUENCE_ID, SEQUENCE_REVIEW,
+                             history_starts=_sequence_starts(_sequence_evidence(path)))
+
+
+def _session_universe(day, union, evidence):
+    # The verified October anchor contains every series except the December entrant.
+    members = set(union) - {"TSLA"}
+    for effective, action, ticker in evidence["changes"]:
+        if "2020-10-30" < effective <= day.isoformat():
+            (members.add if action == "added" else members.remove)(ticker)
+    unresolved = frozenset(t for t, effective in evidence["spins"] if effective <= day.isoformat())
+    proof = evidence["signals"].get(day.isoformat())
+    if proof:
+        encoded = (json.dumps(sorted(members), indent=2) + "\n").encode()
+        if sha256(encoded).hexdigest() != proof[0]:
+            raise DataQualityError([quality_issue("RESEARCH_MEMBERSHIP_MISMATCH", day, "strategy_research")])
+    return SessionUniverse(frozenset(members), unresolved, tuple(proof) if proof else None)
+
+
 @dataclass(frozen=True)
 class _HistoricalClose:
     session: date
     available_at: datetime
     prices: Mapping[str, float]
     currency: str = "USD"
+    universe: SessionUniverse | None = None
 
 
 def read_strategy_history(package, review, first, end, observed_at):
@@ -153,7 +211,17 @@ def prepare_history(dataset, state, first, end, observed_at, sectors):
                 or dataset.history_starts.evidence != review.evidence):
             fail("INVALID_RESEARCH_HISTORY_START", "history_starts")
     package = load_price_package(dataset.package_dir, expected_dataset_id=dataset.dataset_id)
-    if package.universe_as_of > state.model.as_of:
+    evidence = None
+    if (dataset.dataset_id == SEQUENCE_ID or review.evidence == SEQUENCE_REVIEW.evidence
+            or "union only; evidence sha256:" in package.source):
+        if (dataset.dataset_id != SEQUENCE_ID or type(review) is not AdjustmentReview or review != SEQUENCE_REVIEW
+                or first != review.start or end != review.end or state.model.as_of != SEQUENCE_DATES[0][0]
+                or state.model.quantities or state.model.cash != 10000):
+            fail("INVALID_RESEARCH_SEQUENCE", "review/start_state")
+        evidence = _sequence_evidence(dataset.package_dir)
+        if dataset.history_starts != _sequence_starts(evidence):
+            fail("INVALID_RESEARCH_HISTORY_START", "history_starts")
+    elif package.universe_as_of > state.model.as_of:
         fail("RESEARCH_FUTURE_UNIVERSE", "universe_as_of")
     if sectors is not None and (not isinstance(sectors, Mapping) or dict(sectors) != package.sectors):
         fail("RESEARCH_SECTOR_MISMATCH", "sectors")
@@ -174,6 +242,8 @@ def prepare_history(dataset, state, first, end, observed_at, sectors):
     if not sessions or sessions[0] != first or sessions[-1] != end:
         fail("INVALID_RESEARCH_WINDOW", "sessions")
     rows = {day: _HistoricalClose(day, daily_bar_available_at(day),
-                                  {k: v for k, v in values.items() if not isnan(v)})
+                                  {k: v for k, v in values.items() if not isnan(v)},
+                                  universe=_session_universe(day, package.universe, evidence)
+                                  if evidence and day >= state.model.as_of else None)
             for day, values in zip(sessions, prices.to_dict("records"), strict=True)}
     return package, sessions, rows, {name: name for name in prices.columns if name not in excluded}
