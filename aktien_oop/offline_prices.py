@@ -11,6 +11,7 @@ import pandas as pd
 from .configuration_evidence import evidence_snapshot, observe_runtime, plain
 from .core_calc import _period_to_days
 from .data_client import decide_regime, regime_above_sma
+from .historical_research import is_sequence_package
 from .market_data_validation import DataQualityError, daily_bar_available_at, quality_issue, trading_calendar
 from .price_datastore import load_price_package
 from .rebalance import latest_complete_session, validate_trading_symbols
@@ -50,6 +51,9 @@ class OfflinePrices:
             _fail("PACKAGE_PIN_REQUIRED", "price_package/dataset_id")
         # Preserve the input path for the V1 reader's absolute path and reparse checks.
         self.package = load_price_package(path, expected_dataset_id=dataset_id)
+        if is_sequence_package(self.package):
+            # Its universe is the union of all dates, not a membership valid at any BT/RUN as-of.
+            _fail("PACKAGE_SEQUENCE_STAGE_B_ONLY", "dataset_id", dataset_id=self.package.dataset_id)
         path = Path(path)
         self.series = self.package.series
         self.evidence.update(

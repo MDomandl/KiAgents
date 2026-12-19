@@ -104,6 +104,12 @@ SEQUENCE_REVIEW = AdjustmentReview(
 SEQUENCE_DATES = ((date(2020, 10, 30), date(2020, 11, 2)),
                   (date(2020, 11, 30), date(2020, 12, 1)),
                   (date(2020, 12, 31), date(2021, 1, 4)))
+SEQUENCE_SOURCE_MARKER = "union only; evidence sha256:"
+
+
+def is_sequence_package(package):
+    """The shared price pool has no static universe: identify it by pin or by its source marker."""
+    return package.dataset_id == SEQUENCE_ID or SEQUENCE_SOURCE_MARKER in package.source
 
 
 @dataclass(frozen=True)
@@ -213,7 +219,7 @@ def prepare_history(dataset, state, first, end, observed_at, sectors):
     package = load_price_package(dataset.package_dir, expected_dataset_id=dataset.dataset_id)
     evidence = None
     if (dataset.dataset_id == SEQUENCE_ID or review.evidence == SEQUENCE_REVIEW.evidence
-            or "union only; evidence sha256:" in package.source):
+            or is_sequence_package(package)):
         if (dataset.dataset_id != SEQUENCE_ID or type(review) is not AdjustmentReview or review != SEQUENCE_REVIEW
                 or first != review.start or end != review.end or state.model.as_of != SEQUENCE_DATES[0][0]
                 or state.model.quantities or state.model.cash != 10000):

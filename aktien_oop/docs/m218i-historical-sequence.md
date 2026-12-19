@@ -18,7 +18,12 @@ müssen die erzeugten Dateien bytegleich sein. Das Paket bleibt lokal.
 
 `historical_research.sequence_dataset` bindet das Paket an `SEQUENCE_ID`,
 `SEQUENCE_REVIEW` und die separat per `SEQUENCE_HASH` geprüfte `sequence.json`.
-Nur `run_stage_b` unterstützt diese feste Folge. Stage A verwendet den Modellstart
+Nur `run_stage_b` unterstützt diese feste Folge. Der gemeinsame Offline-Einstieg
+von BT und RUN (`--price-package`) lehnt das Paket mit `PACKAGE_SEQUENCE_STAGE_B_ONLY` ab, unmittelbar
+nachdem `load_price_package` es vollständig geladen und geprüft hat (Manifest, Hashes, Universum und alle
+Kursreihen). Ausgabe- und Entscheidungsverzeichnisse werden nicht angelegt, Kursfenster für Signal, Bewertung
+oder Ausführung nicht ausgewertet und keine Caches beschrieben. Erkannt wird es
+über `SEQUENCE_ID` oder die Quellkennung `union only; evidence sha256:` im Manifest. Stage A verwendet den Modellstart
 als Historienbeginn und scheitert deshalb am vorgeschriebenen Warmup.
 Der Zeitraum umfasst 01.08.2018 bis 04.01.2021, der Start am 30.10.2020
 genau 10.000 USD synthetisches Cash ohne Positionen. Signal und Ausführung sind
