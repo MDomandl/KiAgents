@@ -20,7 +20,7 @@ PARAMS = CalcParams("", "800d", True, 63, 10, rebalance="monthly", friction_eps=
 NAMES = {"AIV", "TSLA", "PFE", "VTRS", "NEW"}
 
 
-def fixture_dataset(tmp_path, monkeypatch, spins):
+def fixture_dataset(tmp_path, monkeypatch, spins, *, stale_december=False):
     days = list(trading_calendar("XNYS", p.START, builder.END, "test")
                 .sessions_in_range(p.START, builder.END).strftime("%Y-%m-%d"))
     bars = {t: {d: (10, 10) for d in days if t != "NEW" or d >= "2020-09-24"}
@@ -29,6 +29,9 @@ def fixture_dataset(tmp_path, monkeypatch, spins):
     for i, (signal, _) in enumerate(builder.DATES):
         members = NAMES - ({"TSLA"} if i < 2 else {"AIV"})
         proofs[signal] = [p.digest(p.json_bytes(sorted(members))), str(i) * 64, i]
+    if stale_december:
+        # Pin a valid file containing November's membership digest for December.
+        proofs["2020-12-31"][0] = proofs["2020-11-30"][0]
     proof = p.json_bytes(dict(signals=proofs, late={"NEW": "2020-09-24"}, spins=spins,
                               changes=[("2020-12-21", "added", "TSLA"), ("2020-12-21", "removed", "AIV")]))
     key, files = builder.package_files({t: {"sector": "test"} for t in NAMES}, days, bars, p.digest(proof))
@@ -62,6 +65,27 @@ def replay(dataset, monkeypatch, targets, **options):
 
 
 SPINS = [("PFE", "2020-11-17"), ("AIV", "2020-12-15")]
+
+
+def test_stale_membership_digest_blocks_before_signal_calculation(tmp_path, monkeypatch):
+    dataset = fixture_dataset(tmp_path, monkeypatch, SPINS, stale_december=True)
+    result, calls = replay(dataset, monkeypatch, ["VTRS"] * 3)
+    assert result["status"] == "blocked" and not calls
+    assert result["daily"] is result["final_state"] is None
+    issue = result["diagnostics"][0]
+    assert (issue["code"], issue["as_of"]) == ("RESEARCH_MEMBERSHIP_MISMATCH", "2020-12-31")
+
+
+def test_sequence_package_blocked_in_stage_a(tmp_path, monkeypatch):
+    dataset = fixture_dataset(tmp_path, monkeypatch, SPINS)
+    state = history.HistoricalState(dataset.dataset_id, PortfolioState(START, "USD", 10000, {}))
+    result = research.compare_stage_a(
+        dataset, state, end=END, plans=(), quantity_basis=history.HISTORICAL_QUANTITY_BASIS,
+        observed_at=daily_bar_available_at(END),
+    )
+    assert result["status"] == "blocked" and result["daily"] is None and not result["events"]
+    issue = result["diagnostics"][0]
+    assert (issue["code"], issue["field"]) == ("INVALID_RESEARCH_SEQUENCE", "review/start_state")
 
 
 def test_sequence_signal_inputs_and_confirmed_state(tmp_path, monkeypatch):
