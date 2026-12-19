@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from aktien_oop import historical_research as history, strategy_research as research
-from aktien_oop.core_calc import CalcParams
+from aktien_oop.core_calc import CalcParams, balanced_v2_params
 from aktien_oop.market_data_validation import daily_bar_available_at, trading_calendar
 from aktien_oop.portfolio_accounting import PortfolioState
 from aktien_oop.tools import build_sp500_sequence as builder
@@ -54,7 +54,10 @@ def replay(dataset, monkeypatch, targets, **options):
         assert set(universe) == set(frame) == set(sectors(None))
         assert str(frame.index[-1].date()) == params.as_of
         calls.append((set(universe), previous["prev_holdings"]))
-        return {targets[len(calls) - 1]: 1.0}, pd.Series(dtype=float)
+        target = {targets[len(calls) - 1]: 1.0}
+        scores = pd.Series(dtype=float)
+        scores.attrs["candidate_weights"] = target
+        return target, scores
 
     monkeypatch.setattr(research, "calculate_portfolio", calculate)
     state = history.HistoricalState(dataset.dataset_id, PortfolioState(START, "USD", 10000, {}))
@@ -107,7 +110,8 @@ def test_sequence_signal_inputs_and_confirmed_state(tmp_path, monkeypatch):
     ("AIV", [], "2020-12-21", "RESEARCH_MEMBERSHIP_EXIT"),
     ("VTRS", [("VTRS", "2020-11-02")], "2020-11-02", "UNRESOLVED_HELD_RESEARCH_EVENT"),
 ])
-def test_stop_before_mark_or_booking(tmp_path, monkeypatch, ticker, spins, day, code):
+@pytest.mark.parametrize("v2", [False, True])
+def test_stop_before_mark_or_booking(tmp_path, monkeypatch, ticker, spins, day, code, v2):
     dataset = fixture_dataset(tmp_path, monkeypatch, spins)
     original = research._model_close
 
@@ -116,7 +120,11 @@ def test_stop_before_mark_or_booking(tmp_path, monkeypatch, ticker, spins, day, 
         return original(row, *args)
 
     monkeypatch.setattr(research, "_model_close", before_boundary)
-    result, _ = replay(dataset, monkeypatch, [ticker] * 3)
+    options = {}
+    if v2:
+        monkeypatch.setattr(research, "regime_above_sma", lambda *_: (True, []))
+        options.update(profile=research.BALANCED_V2_PROFILE, params=balanced_v2_params("", adjusted=True))
+    result, _ = replay(dataset, monkeypatch, [ticker] * 3, **options)
     assert result["status"] == "blocked" and result["daily"] is result["final_state"] is None
     issue = result["diagnostics"][0]
     assert (issue["code"], issue["as_of"], issue["ticker"]) == (code, day, ticker)

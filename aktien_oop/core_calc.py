@@ -260,6 +260,23 @@ class CalcParams:
     min_history_days: int = 0
     dump_directory: Path | None = None
 
+
+BALANCED_V2 = "balanced_v2"
+
+
+@dataclass(frozen=True)
+class BalancedV2Params(CalcParams):
+    portfolio_contract: str = BALANCED_V2
+
+
+def balanced_v2_params(as_of: str, *, adjusted: bool) -> BalancedV2Params:
+    """Fixed research inputs. Synthetic fixtures use their own price basis."""
+    return BalancedV2Params(
+        as_of, "800D", adjusted, 200, 63, min_history_days=260, gap_filter=0.12,
+        top_k=15, buffer_k=3, max_active_names=9, use_sector_limits=True, max_per_sector=2,
+        friction_eps=0.0015, cost_bps=10.0, slippage_bps=5.0, rebalance="monthly",
+    )
+
 # Signaturen für die Injektionsfunktionen
 GetPricesFn  = Callable[[Sequence[str], str, str, bool], pd.DataFrame]
 GetSectorsFn = Callable[[Sequence[str]], Dict[str, str]]
@@ -395,6 +412,9 @@ def select_topk_buffer(
     top_k = int(p.top_k)
     buf_k = max(int(p.buffer_k or 0), 0)
     cutoff = top_k + buf_k
+    if isinstance(p, BalancedV2Params):
+        held = set(prev_holdings)
+        prev_holdings = [ticker for ticker in s.index if ticker in held]
 
     picked: list[str] = []
     per_sec: Dict[str,int] = {}
@@ -684,11 +704,17 @@ def _apply_friction_eps(
         return dict(weights)
 
     merged: Dict[str, float] = {}
-    keys = {str(k) for k in weights} | {str(k) for k in prev_weights}
+    qualified = isinstance(p, BalancedV2Params)
+    keys = set(weights) if qualified else {str(k) for k in weights} | {str(k) for k in prev_weights}
     for ticker in sorted(keys):
         old_weight = float(prev_weights.get(ticker, 0.0))
         new_weight = float(weights.get(ticker, 0.0))
-        kept_weight = old_weight if abs(new_weight - old_weight) < eps else new_weight
+        eligible = not qualified or (ticker != "CASH" and old_weight > 0 and new_weight > 0)
+        delta = abs(new_weight - old_weight)
+        # Treat subtraction noise at the threshold as equality (unit budget).
+        if qualified and math.isclose(delta, eps, rel_tol=0, abs_tol=math.ulp(1.0)):
+            eligible = False
+        kept_weight = old_weight if eligible and delta < eps else new_weight
         if kept_weight > 0.0:
             merged[ticker] = kept_weight
 
@@ -861,6 +887,20 @@ def _dump_weights(weight_raw: Dict[str, float], weight_after_round: Dict[str, fl
     ).to_csv(out_weights, index=False)
 
 
+def _check_proceed(weights, candidates, sectors, p: BalancedV2Params):
+    counts = {}
+    for ticker, weight in weights.items():
+        sector = _norm_sector(sectors.get(ticker))
+        if (ticker == "CASH" or sector is None or not math.isfinite(weight) or weight <= 0
+                or not _sector_ok(counts, sector, p)):
+            raise DataQualityError([quality_issue("INVALID_PROCEED_TARGET", p.as_of, "portfolio_selection",
+                                                 ticker=ticker)])
+        counts[sector] = counts.get(sector, 0) + 1
+    if (weights.keys() != candidates.keys() or len(weights) > p.max_active_names
+            or abs(math.fsum(weights.values()) - 1) > WEIGHT_BUDGET_TOLERANCE):
+        raise DataQualityError([quality_issue("INVALID_PROCEED_TARGET", p.as_of, "portfolio_selection")])
+
+
 def calculate_portfolio(
     universe: Sequence[str],
     p: CalcParams,
@@ -873,12 +913,20 @@ def calculate_portfolio(
     Ein-Schuss-Berechnung für EIN as_of.
     Liefert: (weights_dict, scores_series)
     """
+    qualified = isinstance(p, BalancedV2Params)
+    if qualified:
+        expected = balanced_v2_params(p.as_of, adjusted=p.adjusted)
+        if p != expected or type(p.adjusted) is not bool:
+            raise DataQualityError([quality_issue("INVALID_PORTFOLIO_CONTRACT", p.as_of, "portfolio_selection")])
+        p = expected
     prices = get_prices(universe, p.as_of, p.period, p.adjusted)
     prices = validate_price_index(prices_through(prices, p.as_of), p.as_of, "portfolio_prices")
     prices = prices.loc[(prices.index <= pd.Timestamp(p.as_of).tz_localize(None)) &
                         (prices.index >= pd.Timestamp(p.as_of).tz_localize(None) -
                          pd.Timedelta(days=_period_to_days(p.period)))]
     held = {t for t, w in (prev_weights or {}).items() if t != "CASH" and float(w) > 0}
+    if qualified and prev_holdings is None:
+        prev_holdings = sorted(held)
     required = max(max(p.score_days, 63) + 21, p.vol_days + 1, 100, p.min_history_days,
                    p.sma_days if p.use_under_sma else 0)
     prices, diagnostics = validate_prices(prices, list(dict.fromkeys([*universe, *sorted(held)])),
@@ -975,7 +1023,7 @@ def calculate_portfolio(
         _dump_selection(scores, keep, names, sectors, p, prev_holdings=prev_holdings)
 
     # einfache Equal-Weights (falls du Caps/Rundung willst: in size_weights spiegeln)
-    weights_raw = size_weights(names, p)
+    weights_raw = size_weights(names[:p.max_active_names] if qualified else names, p)
     weights_after_round = dict(weights_raw)
     weights = dict(weights_after_round)
 
@@ -1000,7 +1048,12 @@ def calculate_portfolio(
 
             weights = kept
 
-    if getattr(p, "dump_weights", False):
+    if qualified:
+        candidates = weights
+        weights = _apply_friction_eps(candidates, prev_weights, p)
+        _check_proceed(weights, candidates, sectors, p)
+        scores.attrs["candidate_weights"] = candidates
+    elif getattr(p, "dump_weights", False):
         before_friction = weights
         after_friction = {}
         weights = _apply_friction_eps(weights, prev_weights, p, before_normalization=after_friction)

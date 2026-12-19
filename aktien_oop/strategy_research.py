@@ -10,6 +10,7 @@ import pandas as pd
 
 from .config import normalize_ticker
 from .core_calc import (
+    BALANCED_V2, BalancedV2Params, balanced_v2_params,
     CalcParams, _period_to_days, calculate_portfolio, require_confirmed_regime, trade_number, weight_turnover,
 )
 from .data_client import decide_regime, regime_above_sma
@@ -61,6 +62,9 @@ class ResearchProfile:
     require_above_sma: bool
     regime_below_action: str
     regime_sma_days: int
+
+
+BALANCED_V2_PROFILE = ResearchProfile(BALANCED_V2, True, "HOLD", 200)
 
 
 def _fail(code, session, field, **details):
@@ -424,9 +428,11 @@ def _freeze_signal(timing, state, valuation, params, profile, sectors, by_sessio
 
         target, scores = calculate(effective)
         diagnostics.extend(scores.attrs.get("data_quality", ()))
-        # Core only exposes the candidate trace with file dumps enabled. A neutral
-        # Friction control on the same signal inputs exposes it in memory.
-        candidate = calculate(replace(effective, friction_eps=0.0))[0] if effective.friction_eps else target
+        if isinstance(effective, BalancedV2Params):
+            candidate = scores.attrs["candidate_weights"]
+        else:
+            # Legacy control run without friction.
+            candidate = calculate(replace(effective, friction_eps=0.0))[0] if effective.friction_eps else target
         friction = dict(eps=effective.friction_eps, previous_weights=signal_weights,
                         candidate_weights=dict(candidate), target_weights=dict(target))
 
@@ -501,7 +507,7 @@ def run_stage_b(dataset: SyntheticDataset | HistoricalDataset, start: PortfolioS
                 history_start: date, end: date,
                 quantity_basis: str, observed_at: datetime, profile: ResearchProfile, params: CalcParams,
                 sectors: Mapping[str, str], costs: ModelCosts | None = None) -> dict:
-    """Replay D6 signals and bookings. An explicit cost model overrides CalcParams fees/slippage."""
+    """Replay D6 signals and bookings. Only legacy profiles allow different cost overrides."""
     result = _result(dataset, start, end, quantity_basis, observed_at, "B",
                      {"weight_drift": "M1.80/1", "strategy": "M1-core/1"}, costs)
     result.update(history_start=str(history_start), profile=None, effective_parameters=None, final_state=None)
@@ -517,6 +523,13 @@ def run_stage_b(dataset: SyntheticDataset | HistoricalDataset, start: PortfolioS
             _fail("INVALID_RESEARCH_PROFILE", start.as_of, "profile")
         if params.adjusted is not isinstance(dataset, HistoricalDataset):
             _fail("INCONSISTENT_RESEARCH_PRICE_BASIS", start.as_of, "adjusted")
+        if profile.name == BALANCED_V2 or isinstance(params, BalancedV2Params):
+            expected = balanced_v2_params(params.as_of, adjusted=params.adjusted)
+            if (profile != BALANCED_V2_PROFILE or params != expected
+                    or (costs is not None and costs != ModelCosts(expected.cost_bps, expected.slippage_bps))):
+                _fail("INVALID_PORTFOLIO_CONTRACT", start.as_of, "balanced_v2")
+            params = expected
+            result["model_versions"].update(strategy=BALANCED_V2, costs="M1.80/D4-full")
         if (params.rebalance not in ("weekly", "monthly") or _period_to_days(params.period) < 1
                 or params.dump_scores or params.dump_selection or params.dump_weights or params.dump_directory is not None
                 or not isinstance(sectors, Mapping)):
