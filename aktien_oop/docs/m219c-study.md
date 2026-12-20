@@ -126,8 +126,8 @@ und nach dem letzten Signal aufgenommene Mitglieder. Ab dem ersten Signal
 gelten die Änderungen jeweils ab ihrem Wirksamkeitstag, auch im Dezember.
 
 Für `M2.19c/B/2` braucht jedes Jahr einen geprüften `StudyPin` mit Dataset-ID
-und SHA-256 von `sequence.json` und `spins.json`. Die Liste `STUDY_PINS` bleibt
-bis M2.19c.3 leer. Der Builder gibt beim ersten erfolgreichen Aufbau der
+und SHA-256 von `sequence.json` und `spins.json`. In `STUDY_PINS` müssen
+Jahr und Dataset-ID jeweils eindeutig sein. Der Builder gibt beim ersten Aufbau der
 Nachweise die drei Werte aus und stoppt ohne passenden Eintrag vor der
 Ablage. Erst mit eingetragenem Nachweis prüft er das Paket und legt es
 lokal als `M2.19c-sp500-<Jahr>-v1` ab. Vorhandene Dateien müssen bytegleich
@@ -149,6 +149,94 @@ zählt ausschließlich gebuchte Ereignisse und prüft eine mitgelieferte
 müssen Signale und Buchungen den vor diesem Tag fälligen Terminen entsprechen.
 Eine vorhandene Tagesreihe oder ein widersprüchlicher Nachweis führt zu
 `FAILED_VALIDATION`. Teilperioden-NAVs bleiben M2.19c.4 vorbehalten.
+
+## M2.19c.3 – Datenprüfung vor den Strategieläufen
+
+Quelle ist das über SHA-256 gebundene Inventar vom 17.12.2026 mit sieben
+Archiven. Die drei technisch qualifizierten Pakete benötigen vor einem Lauf
+noch unabhängiges R3-Review und menschliche Freigabe. Die vollständigen
+IDs und beide SHA-256 stehen in `historical_research.STUDY_PINS`, in der
+Reihenfolge Dataset, `sequence.json`, `spins.json`.
+
+| Jahr | Datenstatus | Pool | Sitzungen inkl. Warmup | Mitglieder Start → Ende | Zugänge / Abgänge nach Start | Spätere Anfänge / Enden | Ereigniszeilen |
+|---|---|---:|---:|---|---|---|---:|
+| 2015 | BLOCKED_DATA | 531 | 818 | 502 → 504 | 29 / 27 | 18 / 17 | 6.345 |
+| 2017 | technisch qualifiziert | 533 | 819 | 505 → 505 | 28 / 28 | 12 / 14 | 6.528 |
+| 2020 | technisch qualifiziert | 521 | 819 | 505 → 505 | 16 / 16 | 10 / 5 | 6.183 |
+| 2022 | technisch qualifiziert | 520 | 820 | 505 → 503 | 15 / 17 | 4 / 10 | 5.972 |
+
+| Jahr | Bewertungstage | Ereignissperren je Signal | Danach < 260 Kurse | Datenkandidaten je Signal | Abspaltungen ab Start, freigegeben / gesperrt |
+|---|---:|---|---|---|---|
+| 2017 | 252 | 23–28 | 2–4 | 473–480 | 2 / 12 |
+| 2020 | 254 | 11–17 | 2–5 | 485–490 | 1 / 6 |
+| 2022 | 252 | 13–19 | 1–2 | 483–491 | 0 / 4 |
+
+Die Bereiche sind Minima und Maxima aus zwölf Signalen je Jahr vor
+Scoring und Auswahl. Freigegeben sind nach erneuter B/2-Einzelprüfung
+VAR (2017, Eröffnung), CTXS (2017, Schluss) und AIV (2020, Eröffnung).
+Nur implizite Wiederanlage in der adjustierten Mutterreihe, ohne zusätzliche
+Stücke, Cash oder Ereigniskosten. Keine Aussage über tatsächlich gehaltene
+Titel oder erreichte Strategieergebnisse.
+
+**2015 bleibt für beide Profile gesperrt.** Bei 103 Übergängen scheitert
+`check_return` mit unveränderter Toleranz. Die Adjustierungsprüfung betrifft
+WINMQ (93) und BCR (1), die Splitprüfung AAPL (5) und GOOGL (4).
+WINMQ ist noch bis zum Austritt am 07.04.2015 relevant. Keine Fehlerkorrektur,
+kein vorgezogener Ausschluss und kein Ersatzjahr. Die folgenden Prüfsummen
+identifizieren nur den verworfenen Entwurf. Keine Freischaltung, keine
+Paketablage und keine Renditeauswertung.
+
+| Entwurf 2015 | SHA-256 |
+|---|---|
+| Dataset | `3523e9bb1444f88722dcecf752f6f16f9936b93a572c3a3c90e07659ac08de7a` |
+| sequence.json | `a4035dc5fb41ac1180ae24a83ef232a7cb94e770858c11fd1667ce21d4222d1f` |
+| spins.json | `c4be616ef66ce24e85c5de287a8653288c6b2a6fb77e478231ebc0bd29c75934` |
+
+### Zeitgrenzen und Rollen
+
+- Die Originalbestände tragen das **Kalenderquartalsende**. Die Änderungen
+  am 30.09.2016 sind bereits im Anker enthalten. Auch der 31.12.2016 und
+  30.09.2017 sind Samstagstermine. Die Jahresendbestände vom 31.12.2017
+  und 31.12.2022 bestätigen nachträglich die letzte Sitzung am 29. bzw.
+  30. Dezember. Dezember 2017 hat keine Änderungen, Dezember 2022 zwei
+  Wechsel. Die Bestätigung liefert keine Kandidaten, Termine oder Kurse.
+  Fehlender oder abweichender Bestand und nachgelagerte Änderungen sperren
+  die Prüfung. Zusätzlicher Abgleich ab Juni des Vorjahres.
+- USD, eindeutige permanente Identitäten, Aliasfolgen, Sektorfeld und
+  lückenlose XNYS-Abdeckung zwischen belegtem Anfang und Ende geprüft.
+  SPY adjustiert und ^GSPC mit Anbieter-Schlusskurs vollständig. Am ersten
+  Kurs gibt es keine Rendite gegen einen früheren Kurs im Paket. Die dort
+  oder vor Erstnotiz liegenden Dividenden und Splits erzeugen keinen
+  Zahlungsanspruch im Modell. Historische Revisionen und Sektoren bleiben
+  Point-in-Time unbestätigt.
+- `study_roles` bindet exakt 91 / 84 / 30 / 47 Zeilen in Jahresreihenfolge
+  zusätzlich über `STUDY_ROLE_HASHES`. Dazu gehören externe Aliasnotierungen,
+  erste Kurse, gespiegelte Vorgängerbeziehungen sowie Delistings und
+  Übernahmeverweise am Historienende. Auch die doppelten unbenannten
+  NLSN-Verweise bleiben im Quellenhash. Keine Fortschreibung eines
+  Vorgängers als Nachfolger, keine Abfindung und kein Verkauf.
+- Ab dem letzten Kurs eines terminierten Titels gilt die bestehende
+  Ereignissperre, auch wenn der Indexaustritt später erfolgt. BCR endet
+  am 28.12.2017 und gehört noch zum Jahresendbestand. Bei LVLT geht der
+  Austritt dem Historienende voraus. Ein betroffener Bestand oder ein
+  ausstehendes positives Ziel stoppt am ersten wirksamen Sperrgrund.
+- Abspaltungen werden pro Mutter und Datum gezählt. Warmup-Fälle bleiben
+  ungeklärt. Fehlende Zuteilung (EXC), fehlender Ausschüttungsbetrag
+  (u. a. GE), Mehrfachabspaltungen (HLT, RTX), Begleitereignisse und
+  abweichende Kursbasis erhalten keine Freigabe. Bekannte Beträge dienen
+  nur dem Faktorabgleich. Für gesperrte Eltern gilt ab Ereignistag die
+  Kandidatensperre bzw. bei Bestand der Abbruch. Keine rückwirkende
+  Änderung. Unbekannte Rollen bleiben Fehler.
+
+### Reproduktion ohne Strategie
+
+```powershell
+.venv311/Scripts/python.exe -B -m aktien_oop.tools.build_sp500_sequence ../market-data/sharadar --study-year 2017
+```
+
+Entsprechend für 2020 und 2022 wiederholen. Bei 2015 ist der erwartete
+Ausgang ein Fehler mit `BLOCKED_DATA` nach Ausgabe der Entwurfsprüfsummen.
+Die beiden Profilplätze 2015 bleiben im späteren Register sichtbar.
 
 ## Lokale Prüfung und R3-Review
 

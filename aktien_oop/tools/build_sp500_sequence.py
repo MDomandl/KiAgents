@@ -44,22 +44,32 @@ def snapshots(raw, baseline, dates=DATES, end=END, *, study_year=None):
     elif dates == ANNUAL:
         quarters.update(("2021-03-31", "2021-06-30", "2021-09-30"))
     events = defaultdict(list)
+    year_end = f"{study_year}-12-31" if study_year else end
+    confirmation = []
     for row in p.rows(raw, "sp500"):
         if anchor <= row["date"] <= end:
             events[row["date"]].append((row["action"], norm(row["ticker"])))
+        elif end < row["date"] <= year_end:
+            require(row["date"] == year_end and row["action"] == "historical", "post-close change")
+            confirmation.append(norm(row["ticker"]))
     current, result, changes = set(), {}, []
     for day in sorted(set(events) | set(dict(dates)) | quarters | {anchor}):
         rows = events[day]
         require(len(set(rows)) == len(rows), "duplicate index row")
         snapshot = {t for k, t in rows if k == "historical"}
         if day == anchor:
-            require(snapshot and len(snapshot) == len(rows) and (study_year or len(snapshot) == 505), "anchor")
+            require(snapshot and (study_year or len(snapshot) == len(rows) == 505), "anchor")
             current = snapshot.copy()
         changed = set()
         for kind, ticker in rows:
             if kind == "historical":
                 continue
             require(kind in ("added", "removed") and ticker not in changed, "unknown/conflicting change")
+            if day == anchor:
+                # The September 2016 close already includes changes effective that day.
+                require((ticker in snapshot) == (kind == "added"), "anchor change")
+                changed.add(ticker)
+                continue
             require((ticker in current) == (kind == "removed"), "membership transition")
             changed.add(ticker)
             (current.add if kind == "added" else current.remove)(ticker)
@@ -71,6 +81,9 @@ def snapshots(raw, baseline, dates=DATES, end=END, *, study_year=None):
         if day in dict(dates):
             require(current and (study_year or len(current) == 505), "size")
             result[day] = current.copy()
+    if year_end > end:
+        # Weekend snapshot is an audit only. Never feed it into a signal or the union.
+        require(sorted(confirmation) == sorted(current), "final weekend snapshot")
     if not study_year:
         require(result[p.SIGNAL] == result["2020-11-30"] == baseline, "baseline")
         require(result["2020-12-31"] == (baseline - {"AIV"}) | {"TSLA"}, "December")
@@ -130,10 +143,81 @@ def prices(raw, meta, days, end=END, *, study=False):
     return bars
 
 
-def annual_actions(events, ends, changes, *, study=False):
+# Exact subsets of the pinned inventory, keyed by first XNYS session. Includes
+# all terminal references (also the two unnamed NLSN buyer references).
+STUDY_ROLE_HASHES = {
+    "2012-10-01": "3036de488dc07f5027e7c3c69d95d38b0b6d4e32da0333468cf04cbb1315e182",
+    "2014-10-01": "324137d502dfc937f15e3ca2747235d8012ccbae0ab512dba7da5cbc2ae4e22a",
+    "2017-10-02": "17ed4cd93416190967a09e31b252eef9de1e945ac24707fa90f2b80a51926fda",
+    "2019-10-01": "36719d04521c8ec8f868218b99c7dfcd85f4f155924223baf068785702fb2c5e",
+}
+
+
+def study_roles(events, ends, bars, start):
+    """Isolate reviewed terminal, predecessor, alias and initial-bar records.
+
+    Nothing is converted, carried to a successor or paid out. The complete event
+    list, including duplicate references, remains bound by the annual hash.
+    """
+    require({(t, d) for d, k, t, c, v in events if k == "delisted"} == set(ends.items()), "delistings")
+    keys = {(d, k, t, c) for d, k, t, c, _ in events}
+    roles, regular = [], []
+    for event in events:
+        d, k, t, c, v = event
+        if k in {"mergerfrom", "mergerto"}:
+            old, new = (t, c) if k == "mergerto" else (c, t)
+            require((d, "mergerfrom", new, old) in keys and (d, "mergerto", old, new) in keys
+                    and (old not in bars or ends.get(old) == d), "merger predecessor")
+        elif k in {"dividend", "split"} and t in bars and d <= min(bars[t]):
+            require(isfinite(float(v)) and float(v) > 0, "initial action")
+        else:
+            terminal = (k in {"acquisitionof", "acquisitionby", "acquisitioncash", "acquisitionstock",
+                              "acquisitionelectstock"} and
+                        (ends.get(c if k == "acquisitionof" else t) == d or (d, "mergerto", t, c) in keys))
+            if terminal and k in {"acquisitionby", "acquisitionof"}:
+                reverse = "acquisitionof" if k == "acquisitionby" else "acquisitionby"
+                require((d, reverse, c, t) in keys, "unpaired terminal acquisition")
+            if not (terminal or k == "delisted" or (k == "listed" and t not in bars)):
+                regular.append(event)
+                continue
+        roles.append(event)
+    if events:
+        require(p.digest(p.json_bytes(roles)) == STUDY_ROLE_HASHES.get(start), "unreviewed study roles")
+    return regular
+
+
+def study_actions(events, ends, bars, start, tracked):
+    regular = study_roles(events, ends, bars, start)
+    # These are unresolved distributions, never a release. Include published
+    # amounts for the vendor factor check only. No amount is imputed.
+    exceptional = {
+        ("TYC", "2012-10-01"), ("ADP", "2014-10-01"),  # first warmup bar
+        ("GE", "2014-07-31"), ("GE", "2017-07-05"), ("YHOO", "2017-06-19"),  # no amount
+        ("EXC", "2022-02-02"),  # no allocation
+        ("CSC", "2015-11-30"), ("WINMQ", "2015-04-27"),  # concurrent dividends
+    }
+    other, unresolved = [], defaultdict(list)
+    for event in regular:
+        d, k, t, c, v = event
+        pair = (c if k == "spunofffrom" else t, d)
+        if k in {"spinoff", "spunofffrom", "spinoffdividend"} and pair in exceptional and pair[0] in tracked:
+            unresolved[pair].append(event)
+        else:
+            other.append(event)
+    cash, splits, spins = classify(other, bars, tracked)
+    for pair, rows in unresolved.items():
+        require(len(set(rows)) == len(rows), "duplicate distribution")
+        spins[pair] = []  # only parent and date enter the sequence
+        for _, kind, _, _, value in rows:
+            if kind == "spinoffdividend":
+                require(isfinite(float(value)) and float(value) > 0, "distribution amount")
+                cash[pair] += float(value)
+    return cash, splits, spins
+
+
+def annual_actions(events, ends, changes):
     """Separate terminal targets from the existing acquirer-only checks."""
-    if not study:
-        require(len(ends) == 6, "terminal count")
+    require(len(ends) == 6, "terminal count")
     keys = {(d, k, t, c) for d, k, t, c, _ in events}
     require({(t, d) for d, k, t, c in keys if k == "delisted"} == set(ends.items()), "delistings")
     terminal = set()
@@ -146,9 +230,6 @@ def annual_actions(events, ends, changes, *, study=False):
         terms = {(last, k, t, buyer) for k in ("acquisitionstock", "acquisitioncash")} & keys
         require(terms, "terminal terms")
         terminal.update(terms | {(last, "acquisitionby", t, buyer), (last, "acquisitionof", buyer, t)})
-    if study:
-        require(len(events) == len(set(events)), "duplicate action")
-        return [e for e in events if e[1] != "delisted" and e[:4] not in terminal]
     # MTCH is already unresolved before index entry. METV is an external listing,
     # referencing the former symbol META, not a listing of the portfolio instrument.
     special = {("2020-06-30", "mergerfrom", "MTCH", "MTCH2"),
@@ -249,14 +330,23 @@ def build(root, *, annual=False, study_year=None):
             check_identity(meta, events, bars)
         tracked = names | {"SPY"}
         ends = {t: r["lastpricedate"] for t, r in meta.items() if r["lastpricedate"] < end}
-        checked = annual_actions(events, ends, changes, study=bool(window)) if annual or window else events
-        cash, splits, spins = classify(checked, bars, tracked)
+        if window:
+            cash, splits, spins = study_actions(events, ends, bars, start, tracked)
+        else:
+            checked = annual_actions(events, ends, changes) if annual else events
+            cash, splits, spins = classify(checked, bars, tracked)
         require(all(t in names and d in days for t, d in spins), "unsupported spin")
-        for ticker in tracked:
+        failures = defaultdict(int)
+        for ticker in sorted(tracked):
             seq = sorted(bars[ticker])
             for prev, day in zip(seq, seq[1:]):
-                check_return(bars[ticker][prev], bars[ticker][day],
-                             cash.get((ticker, day), 0), splits.get((ticker, day), 1))
+                try:
+                    check_return(bars[ticker][prev], bars[ticker][day],
+                                 cash.get((ticker, day), 0), splits.get((ticker, day), 1))
+                except ValueError as exc:
+                    if not window:
+                        raise
+                    failures[ticker, str(exc)] += 1
         late = {t: r["firstpricedate"] for t, r in meta.items() if r["firstpricedate"] > start}
         evidence = dict(changes=changes, spins=sorted(spins), late=late,
                         actions=p.digest(p.json_bytes(events)), signals={})
@@ -283,6 +373,7 @@ def build(root, *, annual=False, study_year=None):
             inputs = spin.source_rows(raw, pairs, window=(days[days.index(signal_start) - 1], end))
             files["spins.json"] = p.json_bytes(spin.qualify(evidence, *inputs, study_id=key))
             print("spins.json", p.digest(files["spins.json"]), flush=True)
+            require(not failures, f"BLOCKED_DATA, unqualified draft only: {dict(failures)}")
         stage = raw / "v1"
         stage.mkdir()
         for name, data in files.items():

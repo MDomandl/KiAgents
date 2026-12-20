@@ -62,6 +62,15 @@ def qualify(seq, actions, meta_rows, bar_rows, *, study_id=None):
         if d < signal:
             continue  # Warmup spins keep excluding their parents.
         events = [r for r in actions if r["date"] == d and t in (r["ticker"], r["contraticker"])]
+        if study_id:
+            require(events, f"{t} missing source events")
+            kinds = sorted(r["action"] for r in events)
+            if kinds != ["spinoff", "spinoffdividend", "spunofffrom"]:
+                # Neither combined events nor incomplete or multiple allocations
+                # can release a parent. The builder checks other roles separately.
+                proof["blocked"].append(dict(parent=t, date=d, actions_sha256=_digest(events),
+                                             reason="not a single isolated distribution", roles=kinds))
+                continue
 
         def one(kind):
             found = [r for r in events if r["action"] == kind]
@@ -77,6 +86,10 @@ def qualify(seq, actions, meta_rows, bar_rows, *, study_id=None):
         require(ratio > 0 and value > 0 and len(events) == (7 if rename else 3), f"{t} events")
         prev = max(day for name, day in bars if name == t and day < d)
         x, y = bars[t, prev], bars[t, d]
+        if study_id and any(r["close"] != r["closeunadj"] for r in (x, y)):
+            proof["blocked"].append(dict(parent=t, date=d, actions_sha256=_digest(events),
+                                         reason="parent price basis"))
+            continue
         require(x["close"] == x["closeunadj"] and y["close"] == y["closeunadj"], f"{t} split")
         item = dict(parent=t, child=c, date=d, actions_sha256=_digest(events), parent_bars_sha256=_digest([x, y]),
                     residual_bp=check_return(_price(x), _price(y), value, 1))
@@ -84,6 +97,9 @@ def qualify(seq, actions, meta_rows, bar_rows, *, study_id=None):
             proof["blocked"].append(dict(item, reason="missing child identity or same-day quote"))
             continue
         z = bars[c, d]
+        if study_id and z["close"] != z["closeunadj"]:
+            proof["blocked"].append(dict(item, reason="child price basis"))
+            continue
         require(z["close"] == z["closeunadj"], f"{c} split")
         for name in (c, t):
             r = meta[name]

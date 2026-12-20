@@ -176,12 +176,30 @@ class StudyPin:
 
 
 # Only reviewed constants belong here (M2.19c.3). No pins supplied by callers or manifests.
-STUDY_PINS: tuple[StudyPin, ...] = ()
+# 2015 is deliberately absent: failed vendor factor checks (BLOCKED_DATA).
+STUDY_PINS: tuple[StudyPin, ...] = (
+    StudyPin(2017, "sha256:8a258dd95819c8aa473b203f0bde615a5c7eb886318bd04e43dcd1f6c30941cb",
+             "b632a3dffcd0a000016c73284bd25874ca9f3439c803f09210e2ae49f638769a",
+             "9bdbeeaa6977565a507375138afc51860799f55919b818939796a4666ca1845c"),
+    StudyPin(2020, "sha256:7152d6e1319cd0613545d2805079681b6684d6fc2ec27d44233b7737d62752e4",
+             "19ff91ad988e45a69a8cc302e5289c67622578efa0aa879bdd6541f49c78f7b1",
+             "835b26ec88c2a9cf75e48d44e14a9b6612e3d2e9e12f192f73d5e0a5209f1774"),
+    StudyPin(2022, "sha256:245c905a4f316b1ef024dc7d9782c1204eb4d7df0476e9239aeb24d17af4874d",
+             "959dfd16f845638d7788f0fdca1a5ce7ee455364596512304725251b9963dbb8",
+             "f613248200ed8f6e0a9c982bba46d1abd891dc5e9634daa3859090d9a00022f6"),
+)
 STUDY_CONTRACT = "M2.19c/B/2"
 
 
+def _study_pins():
+    if (len({pin.year for pin in STUDY_PINS}) != len(STUDY_PINS)
+            or len({pin.dataset_id for pin in STUDY_PINS}) != len(STUDY_PINS)):
+        raise ValueError("ambiguous study year or dataset ID")
+    return STUDY_PINS
+
+
 def study_pin(dataset_id):
-    return next((pin for pin in STUDY_PINS if pin.dataset_id == dataset_id), None)
+    return next((pin for pin in _study_pins() if pin.dataset_id == dataset_id), None)
 
 
 def is_sequence_package(package):
@@ -218,7 +236,7 @@ def sequence_dataset(path, *, annual=False, spin_proof_dir=None, study_year=None
     """Fixed V1 unions. Read the bound proof again on every preparation."""
     if study_year is not None:
         window = study_window(study_year)
-        pins = [pin for pin in STUDY_PINS if pin.year == study_year]
+        pins = [pin for pin in _study_pins() if pin.year == study_year]
         if annual or spin_proof_dir is not None or len(pins) != 1:
             raise ValueError("unapproved or ambiguous study")
         pin, = pins

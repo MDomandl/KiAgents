@@ -314,6 +314,49 @@ def test_study_spin_evidence_uses_only_eligible_dates(opening, closing, valuatio
     assert bool(proof["released"]) == bool(valuation)
 
 
+@pytest.mark.parametrize("fault", ["multiple", "missing", "parent", "child", "concurrent"])
+def test_study_complex_spins_never_release_on_price_match(fault):
+    from aktien_oop.tools.qualify_sp500_spins import qualify
+    day = "2017-01-03"
+    seq = dict(anchor_date="2016-12-30", spins=[("A", day)])
+    actions = [dict(date=day, action=k, ticker=t, contraticker=c, value=v) for k, t, c, v in (
+        ("spinoff", "A", "B", "0.5"), ("spunofffrom", "B", "A", "0.5"), ("spinoffdividend", "A", "B", "5"))]
+    if fault == "multiple":
+        actions.append(dict(actions[0], contraticker="C"))
+    elif fault == "missing":
+        actions = actions[-1:]
+    elif fault == "concurrent":
+        actions.append(dict(actions[0], action="dividend"))
+    bars = [dict(ticker="A", date="2016-12-30", close=100, closeunadj=100, closeadj=95),
+            dict(ticker="A", date=day, close=95, closeunadj=190 if fault == "parent" else 95, closeadj=95),
+            dict(ticker="B", date=day, open=10, close=8, closeunadj=16 if fault == "child" else 8)]
+    proof = qualify(seq, actions, [{"ticker": "B"}], bars, study_id="synthetic")
+    assert not proof["released"]
+    item, = proof["blocked"]
+    assert (item["parent"], item["date"]) == ("A", day)
+    assert item["reason"] == (fault + " price basis" if fault in ("parent", "child")
+                              else "not a single isolated distribution")
+
+
+def test_study_role_hash_keeps_terminal_and_alias_checks(monkeypatch):
+    start, day = "2014-10-01", "2017-01-03"
+    bars = {"A": {start: 1, day: 2}, "B": {day: 1}}
+    roles = [(start, "dividend", "A", "", "1"), (day, "delisted", "A", "", ""),
+             (day, "mergerfrom", "B", "A", ""), (day, "mergerto", "A", "B", "")]
+    monkeypatch.setitem(builder.STUDY_ROLE_HASHES, start, p.digest(p.json_bytes(roles)))
+    assert builder.study_roles(roles, {"A": day}, bars, start) == []
+    with pytest.raises(ValueError, match="delistings"):
+        builder.study_roles(roles, {}, bars, start)
+    with pytest.raises(ValueError, match="merger predecessor"):
+        builder.study_roles(roles[:-1], {"A": day}, bars, start)
+    with pytest.raises(ValueError, match="unreviewed study roles"):
+        builder.study_roles(roles[1:], {"A": day}, bars, start)
+    with pytest.raises(ValueError, match="unpaired terminal"):
+        builder.study_roles(roles + [(day, "acquisitionby", "A", "B", "")], {"A": day}, bars, start)
+    with pytest.raises(ValueError, match="Unknown action"):
+        builder.study_actions(roles + [(day, "unknown", "A", "", "")], {"A": day}, bars, start, set(bars))
+
+
 def test_study_builder_quarter_checks_and_union(tmp_path, monkeypatch):
     # Synthetic local archives, including an intramonth member and a December change after the last signal.
     from zipfile import ZipFile
@@ -359,12 +402,57 @@ def test_study_builder_quarter_checks_and_union(tmp_path, monkeypatch):
     dest = root / "M2.19c-sp500-2015-v1"
     assert json.loads((dest / "universe.json").read_bytes())["tickers"] == ["A", "B", "C"]
     assert json.loads((dest / "sequence.json").read_bytes())["anchor"] == ["A"]
+    # Factor failures must stop even before a pin lookup, leaving existing packages untouched.
+    before = {f.name: f.read_bytes() for f in dest.iterdir()}
+    read_prices = builder.prices
+
+    def inconsistent(*args, **kwargs):
+        bars = read_prices(*args, **kwargs)
+        bars["A"][days[-1]] = (10, 11, 10)
+        return bars
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builder, "qualify", lambda *a, **kw: pytest.fail("accepted inconsistent factors"))
+        patch.setattr(builder, "prices", inconsistent)
+        with pytest.raises(ValueError, match="BLOCKED_DATA.*Adjusted factor mismatch"):
+            builder.build(root, study_year=2015)
+    assert before == {f.name: f.read_bytes() for f in dest.iterdir()}
     dates = [(str(s), str(x)) for s, x in w.schedule]
     for missing, reason in [(5, "missing quarter"), (9, "quarter-end cross-check"), (3, "quarter-end cross-check")]:
         rows = [dict(date=d, action=k, ticker=t) for i, (d, k, t) in enumerate(records) if i != missing]
         monkeypatch.setattr(p, "rows", lambda *_: rows)
         with pytest.raises(ValueError, match=reason):
             builder.snapshots(None, None, dates, days[-1], study_year=2015)
+
+
+@pytest.mark.parametrize("year", [2017, 2022])
+def test_study_weekend_confirmation_never_enters_selection(monkeypatch, year):
+    w = history.study_window(year)
+    dates = [(str(s), str(x)) for s, x in w.schedule]
+    anchor, closing = f"{year-1}-09-30", f"{year}-12-31"
+    records = [(anchor, "added", "A"), (anchor, "removed", "OLD"),
+               (anchor, "historical", "A"), (f"{year-1}-12-31", "historical", "A"),
+               *((f"{year}-{md}", "historical", "A") for md in ("03-31", "06-30", "09-30")),
+               (f"{year}-12-15", "removed", "A"), (f"{year}-12-15", "added", "B"),
+               (closing, "historical", "B")]
+    monkeypatch.setattr(p, "rows", lambda *_: [dict(date=d, action=k, ticker=t) for d, k, t in records])
+
+    def replay_changes():
+        return builder.snapshots(None, None, dates, str(w.sessions[-1]), study_year=year)
+
+    views, changes = replay_changes()
+    assert list(views.values()) == [{"A"}] * 12
+    assert sorted(changes) == sorted(records[-3:-1])
+    records[-1] = (closing, "historical", "A")
+    with pytest.raises(ValueError, match="final weekend snapshot"):
+        replay_changes()
+    records.append((closing, "added", "A"))
+    with pytest.raises(ValueError, match="post-close change"):
+        replay_changes()
+    records.pop()
+    records[0] = (anchor, "added", "B")
+    with pytest.raises(ValueError, match="anchor change"):
+        replay_changes()
 
 
 def study_fixture(path, monkeypatch, year, fault=None):
@@ -376,7 +464,7 @@ def study_fixture(path, monkeypatch, year, fault=None):
     anchor = names - {"ENTRY"}
     entry, exit_day, spin = map(str, (w.sessions[5], w.sessions[35], w.sessions[-2]))
     bars = {t: {d: (10, 10) for d in days if not (
-        t == "EXIT" and (d < days[10] or d >= exit_day or fault == "gap" and d == days[15]))}
+        t == "EXIT" and (d < days[10] or fault != "exit" and d >= exit_day or fault == "gap" and d == days[15]))}
         for t in names | {"SPY", "^GSPC"}}
     proofs = {}
     for signal, _ in w.schedule:
@@ -390,7 +478,7 @@ def study_fixture(path, monkeypatch, year, fault=None):
         proofs.popitem()
     evidence = p.json_bytes(dict(anchor=sorted(anchor), anchor_date=str(w.sessions[0]),
                                  changes=[(entry, "added", "ENTRY"), (exit_day, "removed", "EXIT")],
-                                 late={"EXIT": days[10]}, ends={"EXIT": str(w.sessions[34])},
+                                 late={"EXIT": days[10]}, ends={} if fault == "exit" else {"EXIT": str(w.sessions[34])},
                                  spins=[("PARENT", spin), ("KEEP", str(w.sessions[-3]))], signals=proofs))
     digest = p.digest(evidence)
     key, files = builder.package_files({t: {"sector": "Tech"} for t in names}, days, bars, digest, window=w)
@@ -449,6 +537,40 @@ def test_study_strict_binding_and_stops(tmp_path, monkeypatch, fault, code):
         assert issue["as_of"] == str(w.sessions[34 if fault == "terminal" else -2])
     elif fault != "future":
         assert not calls
+
+
+def test_study_held_exit_even_with_continuous_prices(tmp_path, monkeypatch):
+    w, ds = study_fixture(tmp_path, monkeypatch, 2017, "exit")
+    result, calls = study_replay(ds, w, monkeypatch, "EXIT")
+    assert result["status"] == "blocked" and result["daily"] is None
+    issue = result["diagnostics"][0]
+    assert (issue["code"], issue["as_of"], issue["ticker"]) == (
+        "RESEARCH_MEMBERSHIP_EXIT", str(w.sessions[35]), "EXIT")
+    assert len(calls) == len(result["events"]) == 2
+    assert "EXIT" in calls[-1][1]
+
+
+@pytest.mark.parametrize("collision", ["year", "dataset_id"])
+def test_study_pin_ambiguity_fails_both_lookups(tmp_path, monkeypatch, collision):
+    first = history.StudyPin(2015, "a", "seq", "spin")
+    second = history.StudyPin(2017, "b", "seq2", "spin2")
+    second = replace(second, **{collision: getattr(first, collision)})
+    monkeypatch.setattr(history, "STUDY_PINS", (first, second))
+    with pytest.raises(ValueError, match="ambiguous study"):
+        history.sequence_dataset(tmp_path, study_year=2015)
+    with pytest.raises(ValueError, match="ambiguous study"):
+        history.study_pin("a")
+
+
+def test_study_registry_excludes_failed_factor_audit(tmp_path):
+    assert sorted(pin.year for pin in history.STUDY_PINS) == [2017, 2020, 2022]
+    with pytest.raises(ValueError, match="unapproved"):
+        history.sequence_dataset(tmp_path, study_year=2015)
+    for pin in history.STUDY_PINS:
+        assert history.study_pin(pin.dataset_id) == pin
+        assert pin.dataset_id.startswith("sha256:")
+        for value in (pin.dataset_id[7:], pin.sequence_hash, pin.spin_hash):
+            assert len(value) == 64 and bytes.fromhex(value).hex() == value
 
 
 def test_study_explicit_admission_and_stage_a(tmp_path, monkeypatch):
