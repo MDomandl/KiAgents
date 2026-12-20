@@ -9,7 +9,7 @@ from hashlib import file_digest
 import json
 from pathlib import Path
 
-from aktien_oop.historical_research import SPIN_HASH, YEAR_HASH, YEAR_ID
+from aktien_oop.historical_research import SPIN_HASH, YEAR_HASH, YEAR_ID, STUDY_CONTRACT
 from aktien_oop.tools import sharadar_pilot as p
 from aktien_oop.tools.build_sp500_sequence import YEAR_OUTPUT, require
 from aktien_oop.tools.check_complex_actions import check_return
@@ -28,7 +28,7 @@ def _digest(obj):
     return p.digest(p.json_bytes(obj))
 
 
-def source_rows(raw, spins):
+def source_rows(raw, spins, *, window=WINDOW):
     """The local extract formerly stored as inputs.local: actions, stock identities, daily bars."""
     inventory = (raw / "SHA256SUMS").read_bytes()
     require(p.digest(inventory) == p.INVENTORY, "inventory")
@@ -40,7 +40,7 @@ def source_rows(raw, spins):
                if (r["ticker"], r["date"]) in spins or (r["contraticker"], r["date"]) in spins]
     names = {r["ticker"] for r in actions} | {r["contraticker"] for r in actions if r["contraticker"]}
     meta = [r for r in p.rows(raw, "tickers") if r["table"] == "stocks" and r["ticker"] in names]
-    bars = [r for r in p.rows(raw, "stocks", sorted(names)) if WINDOW[0] <= r["date"] <= WINDOW[1]]
+    bars = [r for r in p.rows(raw, "stocks", sorted(names)) if window[0] <= r["date"] <= window[1]]
     return actions, meta, bars
 
 
@@ -48,15 +48,18 @@ def _price(row):
     return tuple(float(row[k]) for k in ("close", "closeadj", "closeunadj"))
 
 
-def qualify(seq, actions, meta_rows, bar_rows):
+def qualify(seq, actions, meta_rows, bar_rows, *, study_id=None):
     bars = {(r["ticker"], r["date"]): r for r in bar_rows}
     meta = {r["ticker"]: r for r in meta_rows}
     require(len(bars) == len(bar_rows) and len(meta) == len(meta_rows), "duplicate rows")
     proof = dict(dataset_id=YEAR_ID, sequence_sha256=YEAR_HASH, contract="M2.19b/B/2", inventory=p.INVENTORY,
                  source_sha256=_digest([actions, meta_rows, bar_rows]), tolerance_usd=TOLERANCE_USD,
                  released=[], blocked=[])
+    signal = seq["anchor_date"] if study_id else p.SIGNAL
+    if study_id:
+        proof.update(dataset_id=study_id, sequence_sha256=_digest(seq), contract=STUDY_CONTRACT)
     for t, d in seq["spins"]:
-        if d < p.SIGNAL:
+        if d < signal:
             continue  # Warmup spins keep excluding their parents.
         events = [r for r in actions if r["date"] == d and t in (r["ticker"], r["contraticker"])]
 
@@ -70,7 +73,8 @@ def qualify(seq, actions, meta_rows, bar_rows):
         require(parent["ticker"] == cash["ticker"] == child["contraticker"] == t, f"{t} relation")
         require(c == cash["contraticker"] == child["ticker"] and parent["value"] == child["value"], f"{t} relation")
         ratio, value = float(parent["value"]), float(cash["value"])
-        require(ratio > 0 and value > 0 and len(events) == (7 if t == "BBWI" else 3), f"{t} events")
+        rename = (t, d) == ("BBWI", "2021-08-03")
+        require(ratio > 0 and value > 0 and len(events) == (7 if rename else 3), f"{t} events")
         prev = max(day for name, day in bars if name == t and day < d)
         x, y = bars[t, prev], bars[t, d]
         require(x["close"] == x["closeunadj"] and y["close"] == y["closeunadj"], f"{t} split")
@@ -93,7 +97,7 @@ def qualify(seq, actions, meta_rows, bar_rows):
         if len(matches) != 1:
             proof["blocked"].append(dict(item, reason="no unique valuation within tolerance"))
             continue
-        if t == "BBWI":  # Reviewed in M2.19b.1: LB renamed on the event day, child VSCO (later VSXY).
+        if rename:  # Reviewed in M2.19b.1: LB renamed on the event day, child VSCO (later VSXY).
             require(one("tickerchangefrom")["contraticker"] == "LB" and one("tickerchangeto")["contraticker"] == t,
                     "BBWI rename")
             require("LB" in meta[t]["relatedtickers"].split() and "VSCO" in meta[c]["relatedtickers"].split(),
@@ -106,7 +110,8 @@ def qualify(seq, actions, meta_rows, bar_rows):
                       round(1 + value / _price(y)[0], 6)]
             require(_digest(values) == BBWI_VALUES, "BBWI values")
         proof["released"].append(dict(item, valuation=matches[0]))
-    require(len(proof["released"]) + len(proof["blocked"]) == EVENTS, "event count")
+    count = sum(d >= signal for _, d in seq["spins"]) if study_id else EVENTS
+    require(len(proof["released"]) + len(proof["blocked"]) == count, "event count")
     return proof
 
 

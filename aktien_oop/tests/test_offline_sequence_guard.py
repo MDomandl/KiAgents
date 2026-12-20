@@ -40,13 +40,16 @@ def open_offline(tmp_path, kind, package, dataset_id):
 
 
 @pytest.mark.parametrize("kind", ["BT", "RUN"])
-@pytest.mark.parametrize("identified_by", ["source_marker", "pinned_id"])
+@pytest.mark.parametrize("identified_by", ["source_marker", "pinned_id", "study_id"])
 def test_sequence_package_is_blocked_at_shared_offline_entry(tmp_path, monkeypatch, kind, identified_by):
     if identified_by == "source_marker":
         key = write_package(tmp_path / "package")
     else:
         key = write_package(tmp_path / "package", source="ordinary research package")
-        monkeypatch.setattr(history, "SEQUENCE_ID", key)
+        if identified_by == "study_id":
+            monkeypatch.setattr(history, "STUDY_PINS", (history.StudyPin(2022, key, "a" * 64, "b" * 64),))
+        else:
+            monkeypatch.setattr(history, "SEQUENCE_ID", key)
     offline, open_ = open_offline(tmp_path, kind, tmp_path / "package", key)
     with pytest.raises(DataQualityError) as raised:
         open_()

@@ -46,7 +46,7 @@ def fixture_dataset(tmp_path, monkeypatch, spins, *, stale_december=False):
     return history.sequence_dataset(tmp_path)
 
 
-def replay(dataset, monkeypatch, targets, **options):
+def replay(dataset, monkeypatch, targets, *, start=START, **options):
     calls = []
 
     def calculate(universe, params, prices, sectors, **previous):
@@ -60,7 +60,7 @@ def replay(dataset, monkeypatch, targets, **options):
         return target, scores
 
     monkeypatch.setattr(research, "calculate_portfolio", calculate)
-    state = history.HistoricalState(dataset.dataset_id, PortfolioState(START, "USD", 10000, {}))
+    state = history.HistoricalState(dataset.dataset_id, PortfolioState(start, "USD", 10000, {}))
     args = dict(history_start=date.fromisoformat(p.START), end=END, observed_at=daily_bar_available_at(END),
                 quantity_basis=history.HISTORICAL_QUANTITY_BASIS, params=PARAMS, sectors=None,
                 profile=research.ResearchProfile("fixture", False, "HOLD", 200))
@@ -292,3 +292,176 @@ def test_year_sequence_holding_tail_and_stops(tmp_path, monkeypatch, stop):
     assert result["events"][-1]["execution_date"] == "2021-10-01"
     assert result["daily"][-1]["session"] == "2021-10-29"
     assert not any(row["booking"] for row in result["daily"] if row["session"] > "2021-10-01")
+
+
+@pytest.mark.parametrize("opening,closing,valuation", [(10, 8, "open"), (8, 10, "close"), (10, 10, None)])
+def test_study_spin_evidence_uses_only_eligible_dates(opening, closing, valuation):
+    from aktien_oop.tools.qualify_sp500_spins import qualify
+    day = "2015-03-02"
+    seq = dict(anchor_date="2014-12-31", spins=[("A", "2014-10-01"), ("A", day)])
+    actions = [dict(date=day, action=k, ticker=t, contraticker=c, value=v) for k, t, c, v in (
+        ("spinoff", "A", "B", "0.5"), ("spunofffrom", "B", "A", "0.5"), ("spinoffdividend", "A", "B", "5"))]
+    meta = [dict(ticker=t, currency="USD", firstpricedate="2014-01-01", lastpricedate="2016-01-01",
+                 permaticker=str(i)) for i, t in enumerate("AB", 1)]
+    bars = [dict(ticker="A", date="2015-02-27", close=100, closeunadj=100, closeadj=95),
+            dict(ticker="A", date=day, close=95, closeunadj=95, closeadj=95),
+            dict(ticker="B", date=day, open=opening, close=closing, closeunadj=closing)]
+    proof = qualify(seq, actions, meta, bars, study_id="synthetic")
+    assert proof["dataset_id"] == "synthetic" and proof["sequence_sha256"] == p.digest(p.json_bytes(seq))
+    assert proof["contract"] == history.STUDY_CONTRACT
+    item, = proof["blocked"] + proof["released"]
+    assert item["date"] == day and item.get("valuation") == valuation
+    assert bool(proof["released"]) == bool(valuation)
+
+
+def test_study_builder_quarter_checks_and_union(tmp_path, monkeypatch):
+    # Synthetic local archives, including an intramonth member and a December change after the last signal.
+    from zipfile import ZipFile
+    root = tmp_path / "data"
+    raw = root / "raw/2026-12-17"
+    raw.mkdir(parents=True)
+    records = [("2014-09-30", "historical", "A"), ("2014-12-31", "historical", "A"),
+               ("2015-01-05", "added", "B"), ("2015-01-09", "removed", "B"),
+               ("2015-03-31", "historical", "A"), ("2015-06-30", "historical", "A"),
+               ("2015-09-30", "historical", "A"), ("2015-12-11", "added", "C"),
+               ("2015-12-31", "historical", "A"), ("2015-12-31", "historical", "C")]
+    w = history.study_window(2015)
+    days = trading_calendar("XNYS", w.first_session, w.sessions[-1], "test").sessions_in_range(
+        w.first_session, w.sessions[-1]).strftime("%Y-%m-%d")
+    inventory = []
+
+    def archive(table, rows):
+        path = raw / (table + ".csv.zip")
+        with ZipFile(path, "w") as stream:
+            stream.writestr(table + ".csv", p.csv_bytes(rows))
+        inventory.append(f"{p.digest(path.read_bytes())}  {path.name}")
+
+    archive("sp500", [("date", "action", "ticker"), *records])
+    archive("actions", [("date", "action", "ticker", "contraticker", "value")])
+    archive("tickers", [("ticker", "table", "permaticker", "currency", "sector", "firstpricedate", "lastpricedate"),
+                        *((t, "stocks", i, "USD", "Tech", days[0], days[-1]) for i, t in enumerate("ABC", 1))])
+    for table, tickers in (("stocks", "ABC"), ("funds", ("SPY", "^GSPC"))):
+        archive(table, [("ticker", "date", "close", "closeadj", "closeunadj"),
+                        *((t, d, 10, 10, 10) for t in tickers for d in days)])
+    data = "\n".join(inventory).encode()
+    (raw / "SHA256SUMS").write_bytes(data)
+    monkeypatch.setattr(p, "INVENTORY", p.digest(data))
+    original = builder.qualify
+
+    def inspect(path, **kwargs):
+        pin = history.StudyPin(2015, json.loads((path / "manifest.json").read_bytes())["dataset_id"],
+                               p.digest((path / "sequence.json").read_bytes()), p.digest((path / "spins.json").read_bytes()))
+        monkeypatch.setattr(history, "STUDY_PINS", (pin,))
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(builder, "qualify", inspect)
+    builder.build(root, study_year=2015)
+    dest = root / "M2.19c-sp500-2015-v1"
+    assert json.loads((dest / "universe.json").read_bytes())["tickers"] == ["A", "B", "C"]
+    assert json.loads((dest / "sequence.json").read_bytes())["anchor"] == ["A"]
+    dates = [(str(s), str(x)) for s, x in w.schedule]
+    for missing, reason in [(5, "missing quarter"), (9, "quarter-end cross-check"), (3, "quarter-end cross-check")]:
+        rows = [dict(date=d, action=k, ticker=t) for i, (d, k, t) in enumerate(records) if i != missing]
+        monkeypatch.setattr(p, "rows", lambda *_: rows)
+        with pytest.raises(ValueError, match=reason):
+            builder.snapshots(None, None, dates, days[-1], study_year=2015)
+
+
+def study_fixture(path, monkeypatch, year, fault=None):
+    w = history.study_window(year)
+    first, end = w.first_session, w.sessions[-1]
+    days = list(trading_calendar("XNYS", first, end, "test")
+                .sessions_in_range(first, end).strftime("%Y-%m-%d"))
+    names = {"KEEP", "EXIT", "ENTRY", "PARENT"}
+    anchor = names - {"ENTRY"}
+    entry, exit_day, spin = map(str, (w.sessions[5], w.sessions[35], w.sessions[-2]))
+    bars = {t: {d: (10, 10) for d in days if not (
+        t == "EXIT" and (d < days[10] or d >= exit_day or fault == "gap" and d == days[15]))}
+        for t in names | {"SPY", "^GSPC"}}
+    proofs = {}
+    for signal, _ in w.schedule:
+        members = anchor.copy()
+        if str(signal) >= entry:
+            members.add("ENTRY")
+        if str(signal) >= exit_day:
+            members.remove("EXIT")
+        proofs[str(signal)] = [p.digest(p.json_bytes(sorted(members))), "a" * 64, 0]
+    if fault == "missing signal":
+        proofs.popitem()
+    evidence = p.json_bytes(dict(anchor=sorted(anchor), anchor_date=str(w.sessions[0]),
+                                 changes=[(entry, "added", "ENTRY"), (exit_day, "removed", "EXIT")],
+                                 late={"EXIT": days[10]}, ends={"EXIT": str(w.sessions[34])},
+                                 spins=[("PARENT", spin), ("KEEP", str(w.sessions[-3]))], signals=proofs))
+    digest = p.digest(evidence)
+    key, files = builder.package_files({t: {"sector": "Tech"} for t in names}, days, bars, digest, window=w)
+    released = [dict(parent="KEEP", date=str(w.sessions[-3]))]
+    blocked = [dict(parent="PARENT", date=spin)]
+    proof = p.json_bytes(dict(dataset_id=key, sequence_sha256=digest, contract=history.STUDY_CONTRACT,
+                              released=released, blocked=[] if fault == "incomplete" else blocked))
+    for name, data in (files | {"sequence.json": evidence, "spins.json": proof}).items():
+        (path / name).write_bytes(data)
+    pin = history.StudyPin(year, key, digest, p.digest(proof))
+    monkeypatch.setattr(history, "STUDY_PINS", (pin,))
+    return w, history.sequence_dataset(path, study_year=year)
+
+
+def study_replay(ds, w, monkeypatch, target="KEEP", **kwargs):
+    return replay(ds, monkeypatch, [target] * 12, start=w.sessions[0], history_start=w.first_session,
+                  end=w.sessions[-1], observed_at=daily_bar_available_at(w.sessions[-1]), **kwargs)
+
+
+@pytest.mark.parametrize("year", history.YEARS)
+def test_study_synthetic_schedule_membership_and_tail(tmp_path, monkeypatch, year):
+    w, ds = study_fixture(tmp_path, monkeypatch, year)
+    result, calls = study_replay(ds, w, monkeypatch)
+    assert result["status"] == "qualified", result["diagnostics"]
+    assert result["contract_version"] == "M2.19c/B/2" and result["union_size"] == 4
+    assert result["adjustment_review"]["spins_sha256"] == history.STUDY_PINS[0].spin_hash
+    assert [len(names) for names, _ in calls] == [3, 4] + [3] * 10
+    assert "ENTRY" not in calls[0][0] and "EXIT" not in calls[2][0]
+    assert [(e["signal_as_of"], e["execution_date"]) for e in result["events"]] == [
+        (str(s), str(x)) for s, x in w.schedule]
+    assert [r["session"] for r in result["daily"]] == list(map(str, w.sessions))
+    assert not any(r["booking"] for r in result["daily"] if r["session"] > str(w.schedule[-1][1]))
+    assert result["daily"][-1]["model_quantities"] == result["daily"][-4]["model_quantities"]
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("gap", "PACKAGE_MISSING_PRICE"), ("missing signal", "INVALID_RESEARCH_SEQUENCE"),
+    ("incomplete", "INVALID_RESEARCH_SPIN_PROOF"), ("spins.json", "PACKAGE_HASH_MISMATCH"),
+    ("sequence.json", "PACKAGE_HASH_MISMATCH"), ("weekly", "INVALID_RESEARCH_SEQUENCE"),
+    ("unregistered", "UNSUPPORTED_RESEARCH_EVENT"), ("future", "INVALID_RESEARCH_TARGET"),
+    ("terminal", "UNRESOLVED_HELD_RESEARCH_EVENT"), ("tail", "UNRESOLVED_HELD_RESEARCH_EVENT"),
+])
+def test_study_strict_binding_and_stops(tmp_path, monkeypatch, fault, code):
+    w, ds = study_fixture(tmp_path, monkeypatch, 2017, fault)
+    if fault.endswith(".json"):
+        (tmp_path / fault).write_bytes(b"{}")
+    if fault == "unregistered":
+        monkeypatch.setattr(history, "STUDY_PINS", ())
+    params = replace(PARAMS, rebalance="weekly") if fault == "weekly" else PARAMS
+    target = {"terminal": "EXIT", "tail": "PARENT", "future": "ENTRY"}.get(fault, "KEEP")
+    result, calls = study_replay(ds, w, monkeypatch, target, params=params)
+    assert result["status"] == "blocked" and result["daily"] is None
+    issue = result["diagnostics"][0]
+    assert issue["code"] == code
+    if fault in ("terminal", "tail"):
+        assert issue["as_of"] == str(w.sessions[34 if fault == "terminal" else -2])
+    elif fault != "future":
+        assert not calls
+
+
+def test_study_explicit_admission_and_stage_a(tmp_path, monkeypatch):
+    monkeypatch.setattr(history, "STUDY_PINS", ())
+    with pytest.raises(ValueError, match="unapproved"):
+        history.sequence_dataset(tmp_path, study_year=2015)
+    with pytest.raises(ValueError, match="unplanned year"):
+        history.sequence_dataset(tmp_path, study_year=2016)
+    w, ds = study_fixture(tmp_path, monkeypatch, 2015)
+    with pytest.raises(ValueError, match="ambiguous"):
+        history.sequence_dataset(tmp_path, study_year=2015, annual=True)
+    state = history.HistoricalState(ds.dataset_id, PortfolioState(w.sessions[0], "USD", 10000, {}))
+    result = research.compare_stage_a(ds, state, end=w.sessions[-1], plans=(),
+                                      quantity_basis=history.HISTORICAL_QUANTITY_BASIS,
+                                      observed_at=daily_bar_available_at(w.sessions[-1]))
+    assert result["status"] == "blocked" and result["diagnostics"][0]["code"] == "INVALID_RESEARCH_SEQUENCE"

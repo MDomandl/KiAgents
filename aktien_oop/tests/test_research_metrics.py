@@ -71,7 +71,7 @@ def evidence():
                     price_basis=m.HISTORICAL_PRICE_BASIS, quantity_basis=m.HISTORICAL_QUANTITY_BASIS)
     start = dict(session=str(w.sessions[0]), cash=10000, quantities={}, currency="USD", dataset_id="fixture")
     result = dict(identity, stage="B", contract_version="test", status="qualified", profile=dict(name="balanced_v1"),
-                  history_start=str(w.warmup), end=str(w.sessions[-1]), start_state=start, final_state=identity,
+                  history_start=str(w.first_session), end=str(w.sessions[-1]), start_state=start, final_state=identity,
                   costs=dict(fee_bps=10, slippage_bps=5, cash_yield_annual=0),
                   benchmark="SPY/adjusted_close", regime="^GSPC/provider_close", diagnostics=[], events=[], daily=[])
     spy = dict.fromkeys(w.sessions, 110)
@@ -168,3 +168,59 @@ def test_blocked_preserves_cause_and_no_year_metrics(evidence, events, status):
     assert report["status"] == status and report["booked"] == events
     assert report["diagnostics"] == r["diagnostics"]
     assert "model" not in report and "final_nav" not in report
+
+
+def test_drift_through_hold_and_daily_exposure(evidence):
+    result, w = evidence["result"], evidence["window"]
+    first, last = w.schedule[1][1], w.schedule[3][1]
+    fraction = (w.sessions.index(last) - w.sessions.index(first)) / len(w.sessions)
+    for event in result["events"][2:4]:
+        event["signal_weights"] = {"A": .72, "B": .28}
+    for row in result["daily"]:
+        if str(w.schedule[2][0]) <= row["session"] < str(last):
+            row["weight_drift"]["weights"] = {"A": .72, "B": .28}
+    p = m.evaluate(**evidence)["portfolio"]
+    assert p["signal_drift_max"] == pytest.approx(.12)
+    assert p["positions_mean"] == pytest.approx(2 * fraction)
+    assert p["cash_mean"] == pytest.approx(1 - fraction)
+    assert p["invested_mean"] == pytest.approx(fraction)
+    assert p["cost_fraction"] == pytest.approx((15 + 9985 * .0015) / 10000)
+
+
+@pytest.mark.parametrize("events", [0, 3])
+@pytest.mark.parametrize("status", ["blocked", "pending"])
+def test_stopped_result_rejects_daily_and_wrong_count(evidence, events, status):
+    r = evidence["result"]
+    r.update(status=status, diagnostics=[{"code": "stop"}], events=r["events"][:events])
+    report = m.evaluate(**evidence)
+    assert (report["status"], report["reason"]) == ("FAILED_VALIDATION", "daily series on stopped run")
+    r.update(daily=None, booked=events + 1)
+    report = m.evaluate(**evidence)
+    assert (report["status"], report["reason"]) == ("FAILED_VALIDATION", "incorrect booking count")
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("signal_as_of", "2019-12-31", "invalid event prefix"),
+    ("execution_date", "2020-03-03", "invalid event prefix"),
+    ("action", "unknown", "invalid event prefix"),
+    ("execution_status", "pending", "invalid booking sequence"),
+    ("execution_status", "unknown", "invalid booking sequence"),
+])
+def test_stopped_event_prefix(evidence, field, value, reason):
+    r = evidence["result"]
+    r.update(status="blocked", diagnostics=[{"code": "stop"}], daily=None, events=r["events"][:3])
+    r["events"][1][field] = value
+    report = m.evaluate(**evidence)
+    assert (report["status"], report["reason"]) == ("FAILED_VALIDATION", reason)
+
+
+def test_pending_on_execution_day(evidence):
+    r = evidence["result"]
+    r.update(status="pending", daily=None, events=r["events"][:2],
+             diagnostics=[dict(as_of="2020-02-03", code="RESEARCH_EXECUTION_NOT_AVAILABLE")])
+    r["events"][-1]["execution_status"] = "pending"
+    report = m.evaluate(**evidence)
+    assert (report["status"], report["source_status"], report["booked"]) == ("ABORTED", "pending", 1)
+    r["events"][-1]["execution_status"] = "booked"
+    report = m.evaluate(**evidence)
+    assert (report["status"], report["reason"]) == ("FAILED_VALIDATION", "inconsistent stop date")

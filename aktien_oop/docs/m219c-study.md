@@ -110,6 +110,46 @@ Bewertung erforderlich. Ohne Nachweis bleibt der Vergleich offen.
 SPY, ohne Annualisierung. Kein Füllen, Hochrechnen oder Kürzen vollständiger
 Einzelergebnisse. Abbrüche bleiben sichtbar.
 
+## M2.19c.2 – Sequenzvertrag für die vier Studienjahre
+
+`historical_research.study_window` liefert den gemeinsamen XNYS-Kalender
+für Builder, Stage B und Auswertung. Der nominelle Warmup-Beginn bleibt
+der 1. Oktober. Für 2020 beginnt die tatsächliche Historie am Montag,
+02.10.2017. Für Paket und `history_start` gilt jeweils `window.first_session`.
+
+Der Builder `aktien_oop.tools.build_sp500_sequence` akzeptiert neben den
+bisherigen Modi separat `--study-year 2015|2017|2020|2022`. Er rekonstruiert
+den ersten Signalbestand vom 30. September des Vorjahres aus und prüft
+alle Quartalsstände bis zum letzten Bewertungstag. Die Größe ergibt sich
+aus den Beständen und Änderungen. Der Kurspool enthält auch vorübergehende
+und nach dem letzten Signal aufgenommene Mitglieder. Ab dem ersten Signal
+gelten die Änderungen jeweils ab ihrem Wirksamkeitstag, auch im Dezember.
+
+Für `M2.19c/B/2` braucht jedes Jahr einen geprüften `StudyPin` mit Dataset-ID
+und SHA-256 von `sequence.json` und `spins.json`. Die Liste `STUDY_PINS` bleibt
+bis M2.19c.3 leer. Der Builder gibt beim ersten erfolgreichen Aufbau der
+Nachweise die drei Werte aus und stoppt ohne passenden Eintrag vor der
+Ablage. Erst mit eingetragenem Nachweis prüft er das Paket und legt es
+lokal als `M2.19c-sp500-<Jahr>-v1` ab. Vorhandene Dateien müssen bytegleich
+sein. Ein Aufrufer kann die Prüfsummen nicht als Parameter vorgeben.
+
+`sequence_dataset(path, study_year=...)` bindet beide Nachweise an dasselbe
+Paket. Vorbereitung und Signalplan verlangen den festen Zeitraum, 10.000 USD
+Cash ohne Anteile und zwölf monatliche Termine. Stage A und Offline-BT/RUN
+bleiben gesperrt. Abspaltungen im Warmup bleiben ungeklärt. Danach muss jedes
+Mutterwert-Datum-Paar im Einzelnachweis als freigegeben oder gesperrt
+erscheinen. Keine Übernahme der Sonderfälle von M2.19b. Nicht unterstützte
+Rollen können bereits den Paketaufbau blockieren. M2.18i.1 und M2.19b
+behalten ihre bisherigen IDs, Nachweise und Aufrufe.
+
+Bei `blocked` und `pending` muss die Ereignisfolge lückenlos am ersten
+Plantermin beginnen. Nur das letzte Ereignis darf offen sein. Die Auswertung
+zählt ausschließlich gebuchte Ereignisse und prüft eine mitgelieferte
+`booked`-Angabe dagegen. Liegt bei vorhandenen Signalen ein Diagnosedatum vor,
+müssen Signale und Buchungen den vor diesem Tag fälligen Terminen entsprechen.
+Eine vorhandene Tagesreihe oder ein widersprüchlicher Nachweis führt zu
+`FAILED_VALIDATION`. Teilperioden-NAVs bleiben M2.19c.4 vorbehalten.
+
 ## Lokale Prüfung und R3-Review
 
 Aus AiAgents mit Python 3.11, ohne Strategieausführung oder Schreibzugriffe auf Nachweise:

@@ -9,8 +9,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
 
+import pandas as pd
+
+from .rebalance import rebalance_time, scheduled_signal_days
 from .config import normalize_ticker
-from .market_data_validation import DataQualityError, TRADING_VENUE, daily_bar_available_at, quality_issue
+from .market_data_validation import DataQualityError, TRADING_VENUE, daily_bar_available_at, quality_issue, trading_calendar
 from .portfolio_accounting import PortfolioState
 from .price_datastore import RESEARCH_PURPOSE, STRATEGY_ROLE, _local_directory, _verified_file, load_price_package
 
@@ -128,9 +131,63 @@ YEAR_DATES = SEQUENCE_DATES + tuple(
 SEQUENCE_SOURCE_MARKER = "union only; evidence sha256:"
 
 
+YEARS = (2015, 2017, 2020, 2022)
+
+
+@dataclass(frozen=True)
+class Window:
+    warmup: date
+    sessions: tuple[date, ...]
+    schedule: tuple[tuple[date, date], ...]
+
+    @property
+    def first_session(self):
+        calendar = trading_calendar(TRADING_VENUE, self.warmup, self.sessions[0], "study")
+        return calendar.date_to_session(self.warmup, direction="next").date()
+
+
+def study_window(year):
+    """Fixed XNYS study calendar. Calendar selection alone never authorizes a dataset."""
+    if type(year) is not int or year not in YEARS:
+        raise ValueError("unplanned year")
+    first, end = date(year - 1, 12, 1), date(year, 12, 31)
+    calendar = trading_calendar(TRADING_VENUE, first, end, "research_metrics")
+    signals = scheduled_signal_days(calendar, pd.Timestamp(first), pd.Timestamp(date(year, 11, 30)), "monthly")
+    schedule = tuple((s.date(), rebalance_time(calendar, s).execution_date.date()) for s in signals)
+    sessions = tuple(calendar.sessions_in_range(signals[0], end).date)
+    if len(schedule) != 12 or schedule[-1][1] >= sessions[-1]:
+        raise ValueError("incomplete calendar")
+    return Window(date(year - 3, 10, 1), sessions, schedule)
+
+
+@dataclass(frozen=True)
+class StudyPin:
+    year: int
+    dataset_id: str
+    sequence_hash: str
+    spin_hash: str
+
+    def review(self, window):
+        return AdjustmentReview(
+            self.dataset_id, window.first_session, window.sessions[-1],
+            f"M2.19c/{self.year} sequence.json sha256:{self.sequence_hash}",
+            "USD", "complete", ("dividend", "split", SPIN_KIND), "included_in_adjusted_close_only",
+        )
+
+
+# Only reviewed constants belong here (M2.19c.3). No pins supplied by callers or manifests.
+STUDY_PINS: tuple[StudyPin, ...] = ()
+STUDY_CONTRACT = "M2.19c/B/2"
+
+
+def study_pin(dataset_id):
+    return next((pin for pin in STUDY_PINS if pin.dataset_id == dataset_id), None)
+
+
 def is_sequence_package(package):
     """The shared price pool has no static universe: identify it by pin or by its source marker."""
-    return package.dataset_id in (SEQUENCE_ID, YEAR_ID) or SEQUENCE_SOURCE_MARKER in package.source
+    return (package.dataset_id in (SEQUENCE_ID, YEAR_ID) or study_pin(package.dataset_id) is not None
+            or SEQUENCE_SOURCE_MARKER in package.source)
 
 
 @dataclass(frozen=True)
@@ -146,9 +203,10 @@ class SessionUniverse:
                 raise DataQualityError([quality_issue(code, day, "strategy_research", ticker=min(invalid))])
 
 
-def _sequence_evidence(path, annual=False):
+def _sequence_evidence(path, annual=False, pin=None):
+    digest = pin.sequence_hash if pin else YEAR_HASH if annual else SEQUENCE_HASH
     with _local_directory(path) as directory:
-        return json.loads(_verified_file(directory, "sequence.json", {"sequence.json": YEAR_HASH if annual else SEQUENCE_HASH}))
+        return json.loads(_verified_file(directory, "sequence.json", {"sequence.json": digest}))
 
 
 def _sequence_starts(evidence, review):
@@ -156,8 +214,18 @@ def _sequence_starts(evidence, review):
                               {t: date.fromisoformat(d) for t, d in evidence["late"].items()})
 
 
-def sequence_dataset(path, *, annual=False, spin_proof_dir=None):
+def sequence_dataset(path, *, annual=False, spin_proof_dir=None, study_year=None):
     """Fixed V1 unions. Read the bound proof again on every preparation."""
+    if study_year is not None:
+        window = study_window(study_year)
+        pins = [pin for pin in STUDY_PINS if pin.year == study_year]
+        if annual or spin_proof_dir is not None or len(pins) != 1:
+            raise ValueError("unapproved or ambiguous study")
+        pin, = pins
+        review = pin.review(window)
+        evidence = _sequence_evidence(path, pin=pin)
+        return HistoricalDataset(path, pin.dataset_id, review, spin_proof_dir=path,
+                                 history_starts=_sequence_starts(evidence, review))
     if spin_proof_dir is not None and not annual:
         raise ValueError("M2.19b/B/2 requires the annual package")
     review = year_review(spin_proof_dir is not None) if annual else SEQUENCE_REVIEW
@@ -166,23 +234,32 @@ def sequence_dataset(path, *, annual=False, spin_proof_dir=None):
                              history_starts=_sequence_starts(_sequence_evidence(path, annual), review))
 
 
-def _apply_spin_proof(path, evidence):
+def _apply_spin_proof(path, evidence, pin=None):
     """Only the fixed B/2 sidecar can release exact parent/date pairs. No cash or child booking."""
     with _local_directory(path) as directory:
-        proof = json.loads(_verified_file(directory, "spins.json", {"spins.json": SPIN_HASH}))
+        proof = json.loads(_verified_file(directory, "spins.json", {"spins.json": pin.spin_hash if pin else SPIN_HASH}))
     released = [(item["parent"], item["date"]) for item in proof["released"]]
     spins = [tuple(pair) for pair in evidence["spins"]]
-    if (proof["dataset_id"] != YEAR_ID or proof["sequence_sha256"] != YEAR_HASH
-            or proof["contract"] != "M2.19b/B/2" or not released or len(set(released)) != len(released)
+    if pin:
+        blocked = [(item["parent"], item["date"]) for item in proof["blocked"]]
+        expected = [pair for pair in spins if pair[1] >= evidence["anchor_date"]]
+        valid = sorted(released + blocked) == sorted(expected)
+    else:
+        valid = bool(released)
+    if (proof["dataset_id"] != (pin.dataset_id if pin else YEAR_ID)
+            or proof["sequence_sha256"] != (pin.sequence_hash if pin else YEAR_HASH)
+            or proof["contract"] != (STUDY_CONTRACT if pin else "M2.19b/B/2")
+            or not valid or len(set(released)) != len(released)
             or any(spins.count(pair) != 1 for pair in released)):
-        raise DataQualityError([quality_issue("INVALID_RESEARCH_SPIN_PROOF", YEAR_REVIEW.start, "strategy_research")])
+        raise DataQualityError([quality_issue("INVALID_RESEARCH_SPIN_PROOF", evidence.get("anchor_date", YEAR_REVIEW.start),
+                                              "strategy_research")])
     return dict(evidence, spins=[pair for pair in spins if pair not in released])
 
 
 def _session_universe(day, union, evidence):
     members = set(evidence["anchor"]) if "anchor" in evidence else set(union) - {"TSLA"}
     for effective, action, ticker in evidence["changes"]:
-        if "2020-10-30" < effective <= day.isoformat():
+        if evidence.get("anchor_date", "2020-10-30") < effective <= day.isoformat():
             (members.add if action == "added" else members.remove)(ticker)
     unresolved = frozenset(t for t, effective in evidence["spins"] if effective <= day.isoformat())
     unresolved |= frozenset(t for t, last in evidence.get("ends", {}).items() if last <= day.isoformat())
@@ -238,7 +315,15 @@ def prepare_history(dataset, state, first, end, observed_at, sectors):
     if review.currency != "USD":
         fail("INCONSISTENT_RESEARCH_PRICE_BASIS", "currency")
     # Spins only under the fixed B/2 contract; its sidecar is verified below.
-    spins = dataset.spin_proof_dir is not None and dataset.dataset_id == YEAR_ID and review == year_review(True)
+    pin = study_pin(dataset.dataset_id)
+    window = study_window(pin.year) if pin else None
+    if pin:
+        expected = pin.review(window)
+    elif dataset.dataset_id == YEAR_ID:
+        expected = year_review(dataset.spin_proof_dir is not None)
+    else:
+        expected = SEQUENCE_REVIEW
+    spins = dataset.spin_proof_dir is not None and review == expected and SPIN_KIND in expected.event_kinds
     if (review.treatment != "included_in_adjusted_close_only"
             or any(kind not in ("dividend", "split", *(SPIN_KIND,) * spins) for kind in review.event_kinds)):
         fail("UNSUPPORTED_RESEARCH_EVENT", "review")
@@ -258,19 +343,26 @@ def prepare_history(dataset, state, first, end, observed_at, sectors):
             fail("INVALID_RESEARCH_HISTORY_START", "history_starts")
     package = load_price_package(dataset.package_dir, expected_dataset_id=dataset.dataset_id)
     evidence = None
-    annual = dataset.dataset_id == YEAR_ID
+    annual = dataset.dataset_id == YEAR_ID or pin is not None
     if dataset.spin_proof_dir is not None and not annual:
         fail("INVALID_RESEARCH_SPIN_PROOF", "dataset_id")
-    expected = year_review(dataset.spin_proof_dir is not None) if annual else SEQUENCE_REVIEW
-    if (dataset.dataset_id in (SEQUENCE_ID, YEAR_ID) or review.evidence in (SEQUENCE_REVIEW.evidence, YEAR_REVIEW.evidence)
+    if pin and dataset.spin_proof_dir != dataset.package_dir:
+        fail("INVALID_RESEARCH_SPIN_PROOF", "spin_proof_dir")
+    if (review.evidence in (SEQUENCE_REVIEW.evidence, YEAR_REVIEW.evidence) or review.evidence.startswith("M2.19c/")
             or is_sequence_package(package)):
         if (dataset.dataset_id != expected.dataset_id or type(review) is not AdjustmentReview or review != expected
-                or first != review.start or end != review.end or state.model.as_of != SEQUENCE_DATES[0][0]
+                or first != review.start or end != review.end
+                or state.model.as_of != (window.sessions[0] if pin else SEQUENCE_DATES[0][0])
                 or state.model.quantities or state.model.cash != 10000):
             fail("INVALID_RESEARCH_SEQUENCE", "review/start_state")
-        evidence = _sequence_evidence(dataset.package_dir, annual)
+        evidence = _sequence_evidence(dataset.package_dir, annual, pin)
+        if pin and (evidence.get("anchor_date") != str(state.model.as_of) or not evidence.get("anchor")
+                    or set(evidence["signals"]) != {str(s) for s, _ in window.schedule}
+                    or package.universe_as_of != window.schedule[-1][0]
+                    or not package.source.endswith(SEQUENCE_SOURCE_MARKER + pin.sequence_hash)):
+            fail("INVALID_RESEARCH_SEQUENCE", "study evidence")
         if dataset.spin_proof_dir is not None:
-            evidence = _apply_spin_proof(dataset.spin_proof_dir, evidence)
+            evidence = _apply_spin_proof(dataset.spin_proof_dir, evidence, pin)
         if dataset.history_starts != _sequence_starts(evidence, expected):
             fail("INVALID_RESEARCH_HISTORY_START", "history_starts")
     elif package.universe_as_of > state.model.as_of:
@@ -288,17 +380,18 @@ def prepare_history(dataset, state, first, end, observed_at, sectors):
         return window.prices
 
     if annual:
-        # Only the six pinned acquisition targets have a finite lifetime.
-        # Read each through its actual last session with the strict datastore.
+        # Strict reads between each pinned inception and terminal session.
         ends = evidence["ends"]
+        starts = dataset.history_starts.first_prices
         prices = package._read_prices(
             role=STRATEGY_ROLE, price_basis="adjusted_close",
             tickers=sorted(set(package.universe) - ends.keys()), start=first, end=end,
-            observed_at=observed_at, history_starts=dataset.history_starts.first_prices).prices
+            observed_at=observed_at, history_starts={t: d for t, d in starts.items() if t not in ends}).prices
         for ticker, last in ends.items():
-            prices[ticker] = package.read_prices(
+            prices[ticker] = package._read_prices(
                 role=STRATEGY_ROLE, price_basis="adjusted_close", tickers=[ticker], start=first,
-                end=date.fromisoformat(last), observed_at=observed_at).prices[ticker]
+                end=date.fromisoformat(last), observed_at=observed_at,
+                history_starts={ticker: starts[ticker]} if ticker in starts else {}).prices[ticker]
     else:
         prices = read_strategy_history(package, dataset.history_starts, first, end, observed_at)
     prices["^GSPC"] = read("regime_close", "provider_close", ("^GSPC",))["^GSPC"]

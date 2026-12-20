@@ -1,43 +1,18 @@
 """M2.19c.1: read-only evaluation of verified historical Stage B evidence. No strategy calls."""
 from collections import Counter
-from dataclasses import dataclass
 from datetime import date
 from math import fsum, isclose, isfinite, sqrt
 from statistics import fmean, stdev
 
-import pandas as pd
-
 from aktien_oop.core_calc import _norm_sector
-from aktien_oop.historical_research import HISTORICAL_PRICE_BASIS, HISTORICAL_QUANTITY_BASIS
-from aktien_oop.market_data_validation import TRADING_VENUE, trading_calendar
-from aktien_oop.rebalance import rebalance_time, scheduled_signal_days
-
-
-YEARS = (2015, 2017, 2020, 2022)
+from aktien_oop.historical_research import (
+    HISTORICAL_PRICE_BASIS, HISTORICAL_QUANTITY_BASIS, YEARS, Window, study_window,
+)
 
 
 def _require(ok, label):
     if not ok:
         raise ValueError(label)
-
-
-@dataclass(frozen=True)
-class Window:
-    warmup: date
-    sessions: tuple[date, ...]
-    schedule: tuple[tuple[date, date], ...]
-
-
-def study_window(year):
-    """Report calendar only. No dataset registration or trading authorization."""
-    _require(year in YEARS, "unplanned year")
-    first, end = date(year - 1, 12, 1), date(year, 12, 31)
-    calendar = trading_calendar(TRADING_VENUE, first, end, "research_metrics")
-    signals = scheduled_signal_days(calendar, pd.Timestamp(first), pd.Timestamp(date(year, 11, 30)), "monthly")
-    schedule = tuple((s.date(), rebalance_time(calendar, s).execution_date.date()) for s in signals)
-    sessions = tuple(calendar.sessions_in_range(signals[0], end).date)
-    _require(len(schedule) == 12 and schedule[-1][1] < sessions[-1], "incomplete calendar")
-    return Window(date(year - 3, 10, 1), sessions, schedule)
 
 
 def _levels(days, series):
@@ -183,6 +158,29 @@ def _complete(result, window, spy, sectors, dataset_id):
                 portfolio=_portfolio(daily, {e["execution_date"]: e for e in events}, sectors))
 
 
+def _stopped_bookings(result, window):
+    """Stage B can stop between signal and execution, with at most one open event."""
+    events = result["events"]
+    _require(isinstance(events, list) and len(events) <= len(window.schedule), "invalid event count")
+    booked = 0
+    for i, event in enumerate(events):
+        signal, execution = window.schedule[i]
+        _require((event["signal_as_of"], event["execution_date"]) == (str(signal), str(execution))
+                 and event["action"] in ("PROCEED", "HOLD", "SELL"), "invalid event prefix")
+        if event["execution_status"] == "booked":
+            booked += 1
+        else:
+            _require(event["execution_status"] == "pending" and i == len(events) - 1, "invalid booking sequence")
+    if "booked" in result:
+        _require(type(result["booked"]) is int and result["booked"] == booked, "incorrect booking count")
+    stop = result["diagnostics"][0].get("as_of")
+    if stop and events:
+        day = date.fromisoformat(stop)
+        _require(day in window.sessions and booked == sum(x < day for _, x in window.schedule)
+                 and len(events) == sum(s < day for s, _ in window.schedule), "inconsistent stop date")
+    return booked
+
+
 def evaluate(result, window, spy, sectors, *, dataset_id, contract, profile):
     """Summarize already integrity-checked evidence. Validation failures carry no performance."""
     identity = dict(dataset_id=dataset_id, contract=contract, profile=profile, purpose="strategy_research",
@@ -192,7 +190,7 @@ def evaluate(result, window, spy, sectors, *, dataset_id, contract, profile):
                  and result["purpose"] == "strategy_research" and result["dataset_id"] == dataset_id,
                  "invalid research identity")
         start = result["start_state"]
-        _require(result["history_start"] == str(window.warmup) and result["end"] == str(window.sessions[-1])
+        _require(result["history_start"] == str(window.first_session) and result["end"] == str(window.sessions[-1])
                  and start["session"] == str(window.sessions[0]) and start["dataset_id"] == dataset_id
                  and start["currency"] == "USD" and start["cash"] == 10000 and start["quantities"] == {},
                  "wrong study or start")
@@ -200,11 +198,11 @@ def evaluate(result, window, spy, sectors, *, dataset_id, contract, profile):
             _require(result["contract_version"] == contract and result["profile"]["name"] == profile,
                      "wrong contract or profile")
         if result["status"] in ("blocked", "pending"):
-            _require(result["diagnostics"] and result["daily"] is None, "inconsistent block")
+            _require(result["diagnostics"], "missing stop diagnosis")
+            _require(result["daily"] is None, "daily series on stopped run")
             return dict(identity, status="ABORTED" if result["events"] else "BLOCKED_DATA",
                         source_status=result["status"],
-                        diagnostics=result["diagnostics"], booked=sum(
-                            e["execution_status"] == "booked" for e in result["events"]))
+                        diagnostics=result["diagnostics"], booked=_stopped_bookings(result, window))
         _require(result["status"] == "qualified" and not result["diagnostics"], "invalid status")
         return dict(identity, **_complete(result, window, spy, sectors, dataset_id))
     except (ValueError, KeyError, TypeError, IndexError, ArithmeticError, AttributeError) as error:
