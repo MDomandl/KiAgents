@@ -200,3 +200,95 @@ def test_membership_replay_requires_december_reconciliation(monkeypatch):
     for rows in (anchor + changes, anchor + december, anchor + changes * 2 + december):
         with pytest.raises(ValueError):
             builder.snapshots(None, baseline)
+
+
+@pytest.mark.parametrize("stop", [None, "terminal", "spin", "gap", "weekly", "released",
+                                  "changed", "missing", "other_date", "other_spin", "exit", "end",
+                                  "b1_review", "b2_review"])
+def test_year_sequence_holding_tail_and_stops(tmp_path, monkeypatch, stop):
+    end = history.YEAR_REVIEW.end
+    days = list(trading_calendar("XNYS", p.START, end, "test")
+                .sessions_in_range(p.START, end).strftime("%Y-%m-%d"))
+    names = NAMES | {"EXIT", "ENTRY"}
+    bars = {t: {d: (10, 10) for d in days if not (
+        (t == "NEW" and d < "2020-09-24") or (t == "EXIT" and d > "2021-01-15") or
+        (t == "EXIT" and stop == "gap" and d == "2021-01-14"))}
+        for t in names | {"SPY", "^GSPC"}}
+    anchor = names - {"TSLA", "ENTRY"}
+    proofs = {}
+    for i, (signal, _) in enumerate(builder.ANNUAL):
+        members = anchor.copy()
+        if i >= 2:
+            members = members - {"AIV"} | {"TSLA"}
+        if i >= 3:
+            members = members - {"EXIT"} | {"ENTRY"}
+        proofs[signal] = [p.digest(p.json_bytes(sorted(members))), "a" * 64, i]
+    spins = [("PFE", "2021-10-12")]
+    if stop == "other_spin":
+        spins.append(("PFE", "2021-10-14"))
+    proof = p.json_bytes(dict(signals=proofs, anchor=sorted(anchor), late={"NEW": "2020-09-24"},
+                              ends={"EXIT": "2021-01-15"}, spins=spins,
+                              changes=[("2020-12-21", "added", "TSLA"), ("2020-12-21", "removed", "AIV"),
+                                       ("2021-01-21", "added", "ENTRY"), ("2021-01-21", "removed", "EXIT")]))
+    key, files = builder.package_files({t: {"sector": "test"} for t in names}, days, bars,
+                                       p.digest(proof), annual=True)
+    for name, data in (files | {"sequence.json": proof}).items():
+        (tmp_path / name).write_bytes(data)
+    for module in (history, research):
+        monkeypatch.setattr(module, "YEAR_ID", key)
+    monkeypatch.setattr(history, "YEAR_HASH", p.digest(proof))
+    monkeypatch.setattr(history, "YEAR_REVIEW", replace(history.YEAR_REVIEW, dataset_id=key, evidence=p.digest(proof)))
+    ds = history.sequence_dataset(tmp_path, annual=True)
+    targets = ["EXIT" if stop == "terminal" else "PFE" if stop == "spin" else "VTRS"] * 12
+    if stop in ("released", "changed", "missing", "other_date", "other_spin", "exit", "end", "b1_review"):
+        spin = p.json_bytes(dict(dataset_id=key, sequence_sha256=p.digest(proof), contract="M2.19b/B/2",
+                                 released=[dict(parent="PFE", date="2021-10-11" if stop == "other_date"
+                                                else "2021-10-12")]))
+        for module in (history, research):
+            monkeypatch.setattr(module, "SPIN_HASH", p.digest(spin))
+        ds = history.sequence_dataset(tmp_path, annual=True, spin_proof_dir=tmp_path)
+        if stop != "missing":
+            (tmp_path / "spins.json").write_bytes(spin if stop != "changed" else spin[:-1])
+        targets = [{"exit": "AIV", "end": "EXIT"}.get(stop, "PFE")] * 12
+    if stop == "b1_review":  # B/2 sidecar with the B/1 contract
+        ds = replace(ds, review=history.YEAR_REVIEW)
+    elif stop == "b2_review":  # B/2 contract without the sidecar
+        ds = replace(ds, review=history.year_review(True))
+    params = replace(PARAMS, rebalance="weekly") if stop == "weekly" else PARAMS
+    result, calls = replay(ds, monkeypatch, targets, end=end, observed_at=daily_bar_available_at(end), params=params)
+    if stop == "released":
+        assert result["status"] == "qualified" and result["contract_version"] == "M2.19b/B/2"
+        assert result["adjustment_review"]["spins_sha256"] == p.digest(spin)
+        assert list(result["adjustment_review"]["event_kinds"]) == ["dividend", "split", "spinoff"]
+        before, during = [x for x in result["daily"] if x["session"] in ("2021-10-11", "2021-10-12")]
+        assert not during["booking"] and during["model_cash"] == before["model_cash"]
+        assert during["model_quantities"] == before["model_quantities"]
+        assert during["weight_drift"]["nav"] == before["weight_drift"]["nav"]
+    elif stop:
+        assert result["status"] == "blocked" and result["daily"] is result["final_state"] is None
+        issue = result["diagnostics"][0]
+        if stop in ("terminal", "spin"):
+            assert issue["code"] == "UNRESOLVED_HELD_RESEARCH_EVENT"
+            assert issue["as_of"] == ("2021-01-15" if stop == "terminal" else "2021-10-12")
+        elif stop in ("changed", "missing", "other_date"):
+            assert not calls
+            assert issue["code"] == {"changed": "PACKAGE_HASH_MISMATCH", "missing": "PACKAGE_FILE_MISSING",
+                                     "other_date": "INVALID_RESEARCH_SPIN_PROOF"}[stop]
+        elif stop in ("other_spin", "exit", "end"):
+            assert issue["code"] == ("RESEARCH_MEMBERSHIP_EXIT" if stop == "exit"
+                                      else "UNRESOLVED_HELD_RESEARCH_EVENT")
+            assert issue["as_of"] == {"other_spin": "2021-10-14", "exit": "2020-12-21", "end": "2021-01-15"}[stop]
+        else:
+            assert not calls
+            assert issue["code"] == {"gap": "PACKAGE_MISSING_PRICE",
+                                     "b2_review": "UNSUPPORTED_RESEARCH_EVENT"}.get(stop, "INVALID_RESEARCH_SEQUENCE")
+        return
+    else:
+        assert result["status"] == "qualified" and result["contract_version"] == "M2.19b/B/1"
+        assert list(result["adjustment_review"]["event_kinds"]) == ["dividend", "split"]
+        assert "spins_sha256" not in result["adjustment_review"]
+    assert len(calls) == 12 and "ENTRY" not in calls[2][0] and "ENTRY" in calls[3][0]
+    assert "EXIT" in calls[2][0] and "EXIT" not in calls[3][0]
+    assert result["events"][-1]["execution_date"] == "2021-10-01"
+    assert result["daily"][-1]["session"] == "2021-10-29"
+    assert not any(row["booking"] for row in result["daily"] if row["session"] > "2021-10-01")

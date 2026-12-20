@@ -16,7 +16,7 @@ from .core_calc import (
 from .data_client import decide_regime, regime_above_sma
 from .historical_research import (
     HISTORICAL_PRICE_BASIS, HISTORICAL_QUANTITY_BASIS, HistoricalDataset, HistoricalState, _HistoricalClose,
-    SEQUENCE_DATES, SEQUENCE_ID, prepare_history,
+    SEQUENCE_DATES, SEQUENCE_ID, YEAR_DATES, YEAR_ID, SPIN_HASH, prepare_history,
 )
 from .market_data_validation import (
     DataQualityError, TRADING_VENUE, daily_bar_available_at, quality_issue, trading_calendar,
@@ -307,7 +307,13 @@ def _prepare_fixture(result, dataset, snapshot, history_start, end, quantity_bas
                       universe_provenance=package.universe_provenance, sector_history_verified=False,
                       regime="^GSPC/provider_close", benchmark="SPY/adjusted_close",
                       adjustment_review=evidence)
-        if dataset.dataset_id == SEQUENCE_ID:
+        if dataset.dataset_id == YEAR_ID:
+            result.update(contract_version="M2.19b/B/1", union_size=len(package.universe))
+            if dataset.spin_proof_dir is not None:
+                result["contract_version"] = "M2.19b/B/2"
+                evidence.update(spins_sha256=SPIN_HASH, spinoffs="adjusted_parent_reinvestment_only",
+                                separate_child_booking=False, additional_event_costs_usd=0)
+        elif dataset.dataset_id == SEQUENCE_ID:
             result.update(contract_version="M2.18i.1/B/1", union_size=len(package.universe))
         if dataset.history_starts is not None:
             starts = dataset.history_starts
@@ -543,10 +549,14 @@ def run_stage_b(dataset: SyntheticDataset | HistoricalDataset, start: PortfolioS
         result["effective_parameters"] = asdict(params)
         del result["effective_parameters"]["as_of"]  # The effective as_of is each event's signal_as_of.
         calendar = trading_calendar(TRADING_VENUE, start.as_of, end, "strategy_research")
-        signal_days = scheduled_signal_days(calendar, pd.Timestamp(start.as_of), pd.Timestamp(end), params.rebalance)
+        annual = isinstance(dataset, HistoricalDataset) and dataset.dataset_id == YEAR_ID
+        # October 2021 is valuation only, including the final month-end close.
+        signal_end = YEAR_DATES[-1][0] if annual else end
+        signal_days = scheduled_signal_days(calendar, pd.Timestamp(start.as_of), pd.Timestamp(signal_end), params.rebalance)
         signals = {day.date(): rebalance_time(calendar, day) for day in signal_days}
-        if isinstance(dataset, HistoricalDataset) and dataset.dataset_id == SEQUENCE_ID:
-            if tuple((day, timing.execution_date.date()) for day, timing in signals.items()) != SEQUENCE_DATES:
+        if isinstance(dataset, HistoricalDataset) and dataset.dataset_id in (SEQUENCE_ID, YEAR_ID):
+            expected_dates = YEAR_DATES if annual else SEQUENCE_DATES
+            if tuple((day, timing.execution_date.date()) for day, timing in signals.items()) != expected_dates:
                 _fail("INVALID_RESEARCH_SEQUENCE", start.as_of, "rebalance")
         days = [day for day in sessions if day >= start.as_of]
         result["daily"], result["final_state"] = _replay_stage_b(

@@ -77,3 +77,5 @@ Bei `blocked` fehlen Tagesreihe und Endzustand. Spätere Performanceauswertungen
 müssen abgebrochene Läufe mit Anzahl, Zeitpunkt und Ursache ausweisen.
 Ein stillschweigender Ausschluss würde die Stichprobe zugunsten der
 vollständig durchlaufenen Fälle verzerren.
+
+Die Jahresfolge M2.19b mit den Verträgen B/1 und B/2 ist in [M2.19b](m219b-annual-sequence.md) beschrieben.
