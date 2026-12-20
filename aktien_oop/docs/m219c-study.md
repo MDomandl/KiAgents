@@ -1,0 +1,134 @@
+# M2.19c.1 – Festlegung der explorativen Marktphasenvalidierung
+
+Diese Festlegung erfolgt vor den acht neuen Läufen. Sie erlaubt weder die Ausführung
+neuer Sequenzen noch eine produktive Verwendung. Alle Ergebnisse bleiben
+`purpose=strategy_research`, `binding_eligible=false`. Vier gezielt ausgewählte
+Marktphasen erlauben keinen langfristigen Rentabilitätsnachweis.
+
+## D1 und D2 – feste Stichprobe und Zeitgrenzen
+
+Die Auswahl wurde vorab fachlich festgelegt und allein mit adjustiertem SPY aus
+dem lokalen, gegen das Inventar geprüften Sharadar-Fondsarchiv vom 17.12.2026
+bestätigt. Keine Optimierung, kein Ersatz bei Datenproblemen oder Abbruch.
+
+| Jahr | Charakter | Warmup ab | Startsignal | Erste Ausführung | Ende | Bewertungen | SPY | Max. Drawdown | Volatilität |
+|---|---|---|---|---|---|---:|---:|---:|---:|
+| 2015 | Seitwärts mit zwischenzeitlichen Verlusten | 01.10.2012 | 31.12.2014 | 02.01.2015 | 31.12.2015 | 253 | +1,25 % | −11,91 % | 15,43 % |
+| 2017 | Aufwärts bei geringen Rückschlägen | 01.10.2014 | 30.12.2016 | 03.01.2017 | 29.12.2017 | 252 | +21,70 % | −2,61 % | 6,74 % |
+| 2020 | Crash und Erholung | 01.10.2017 | 31.12.2019 | 02.01.2020 | 31.12.2020 | 254 | +18,37 % | −33,70 % | 33,39 % |
+| 2022 | Abwärts ohne vollständige Erholung | 01.10.2019 | 31.12.2021 | 03.01.2022 | 30.12.2022 | 252 | −18,17 % | −24,50 % | 24,24 % |
+
+Warmup ab einschließlich der ersten XNYS-Sitzung ab dem genannten Datum.
+Die Tabelle bestätigt die Benchmark im Bewertungsfenster. Prüfung von Warmup,
+Regime und Aktienhistorien folgt separat. M2.19b bleibt überlappende Kontrollreferenz.
+
+Je Jahr und Profil neuer Start mit 10.000 USD Modellcash ohne Positionen.
+Keine Zustandsübernahme. Jeweils dieselbe qualifizierte Datenbasis für
+`balanced_v1` und `balanced_v2` mit [unveränderten Profilen](m218j-portfolio.md).
+^GSPC bleibt SMA200-Regimefilter. HOLD lässt Positionen bestehen, SELL würde
+in Cash wechseln und ist bei beiden Profilen regulär nicht zu erwarten.
+
+### Zwölf Signale und Ausführungen je Jahr
+
+XNYS-Monatsultimo Dezember des Vorjahres bis November, nächster zulässiger
+Ausführungsschluss gemäß D6. Angaben als Tag.Monat für Signal / Ausführung.
+Der letzte Dezember dient nach der letzten Ausführung nur der Bewertung.
+
+| Ausführungsmonat | 2015 | 2017 | 2020 | 2022 |
+|---|---|---|---|---|
+| Jan | 31.12/02.01 | 30.12/03.01 | 31.12/02.01 | 31.12/03.01 |
+| Feb | 30.01/02.02 | 31.01/01.02 | 31.01/03.02 | 31.01/01.02 |
+| Mär | 27.02/02.03 | 28.02/01.03 | 28.02/02.03 | 28.02/01.03 |
+| Apr | 31.03/01.04 | 31.03/03.04 | 31.03/01.04 | 31.03/01.04 |
+| Mai | 30.04/01.05 | 28.04/01.05 | 30.04/01.05 | 29.04/02.05 |
+| Jun | 29.05/01.06 | 31.05/01.06 | 29.05/01.06 | 31.05/01.06 |
+| Jul | 30.06/01.07 | 30.06/03.07 | 30.06/01.07 | 30.06/01.07 |
+| Aug | 31.07/03.08 | 31.07/01.08 | 31.07/03.08 | 29.07/01.08 |
+| Sep | 31.08/01.09 | 31.08/01.09 | 31.08/01.09 | 31.08/01.09 |
+| Okt | 30.09/01.10 | 29.09/02.10 | 30.09/01.10 | 30.09/03.10 |
+| Nov | 30.10/02.11 | 31.10/01.11 | 30.10/02.11 | 31.10/01.11 |
+| Dez | 30.11/01.12 | 30.11/01.12 | 30.11/01.12 | 30.11/01.12 |
+
+**2020 ausschließlich rückblickend auswerten.** Das SPY-Hoch vor dem maximalen
+Drawdown am 19.02. und sein Tief am 23.03. begrenzen drei Renditeintervalle
+mit gemeinsamem Grenzschluss. SPY erreichte bis zum Hoch +5,12 %, danach
+−33,70 % und ab Tief bis Jahresende +69,85 %. Das Hoch wurde am 10.08.
+wieder erreicht. Beide Strategien erhalten für die Auswertung dieselben Grenzen.
+Keine Signale, Ausschlüsse, Neustarts oder Zustandsänderungen aus diesen Informationen.
+
+## D3 und D4 – Kennzahlen
+
+- Täglicher Netto-NAV nach M1.80 einschließlich Kosten. Anfangsschluss zählt
+  als Bewertung ohne Tagesrendite. Einfache Renditen aus aufeinanderfolgenden
+  Schlusswerten. Gesamtrendite = Endwert / Startwert − 1. Annualisierung mit
+  Exponent 365,25 / tatsächlich verstrichene Kalendertage auf den Wertquotienten.
+- Größter Verlust relativ zum laufenden Hoch, negativ ausgewiesen. Erstes
+  maximales Tief, letztes zugehöriges Hoch. Erholung in Sitzungen ab Tief bis
+  zum ersten Wiedererreichen des Hochs. Fehlende Erholung bleibt offen.
+- Stichprobenstandardabweichung der Tagesrenditen × √252. Sharpe bei Nullzins
+  = arithmetisches Tagesmittel / tägliche Stichprobenstandardabweichung × √252.
+  Bei Nullstreuung keine Sharpe, bei weniger als zwei Renditen auch keine Volatilität.
+- SPY adjustiert, Buy-and-Hold ohne Kosten ab Startsignal. Ergänzend ab
+  erstem vorgesehenen Ausführungsschluss, auch bei HOLD. Primärer Abstand
+  = Modellrendite minus SPY ab Signal. Quoten im JSON als Dezimalzahlen,
+  Differenzen für die Darstellung mit 100 multiplizieren und in Prozentpunkten berichten.
+- Voller D4 inkl. Cash, zusätzlich ohne erste tatsächliche Investition. Gebühren
+  10 bp und Slippage 5 bp je D4, Gesamtkosten in USD und relativ zum Startkapital.
+- Tägliche Schlussgewichte einschließlich Starttag nach eventueller Buchung.
+  Mittlere und maximale Zahl positiver Aktienpositionen, maximale Titelzahl
+  und maximales Kapitalgewicht je normalisiertem Sektor über alle Tage und
+  Sektoren, mittlerer Cash- und Investitionsanteil. Keine Gleichsetzung
+  gedrifteter Sektorgewichte mit den v2-Zielgrenzen.
+- Größte absolute Einzelabweichung inkl. Cash am Signal vom letzten Ziel
+  (anfangs Cash, HOLD setzt kein neues Ziel). Zu-, Abgänge und fortgeführte
+  Titel je Buchung gegenüber Signalbestand aufsummiert, einschließlich HOLD.
+  PROCEED, HOLD und SELL einzeln zählen.
+
+## D5 und D6 – Evidenz und Abbruch
+
+Die [B/2-Regeln](m219b-annual-sequence.md) gelten mit neuen, separat
+qualifizierten Nachweisen. Keine Übernahme alter Einzelfreigaben.
+Mitgliedschaft, verfügbare Kurse, Identität und Kapitalmaßnahmen bleiben
+Voraussetzungen. Historische Sektoren und Revisionen sind nicht vollständig
+Point-in-Time bestätigt. Ungeklärte gehaltene Ereignisse und wirksame
+Indexaustritte bleiben Abbruchgründe. Keine Zwangsliquidation.
+
+Jede Kombination aus Jahr und Profil bleibt im Ergebnisregister, auch bei
+fehlender Datenfreigabe. Technischen Status vor wirtschaftlichen Kennzahlen berichten.
+
+| Status | Auswertung |
+|---|---|
+| COMPLETE | Geprüfte vollständige Stage-B-Reihe, zwölf gebuchte Ereignisse und vollständiger SPY-Vergleich |
+| BLOCKED_DATA | Fehlende Datenfreigabe oder gesperrtes/offenes Ergebnis ohne Signal, Diagnose erhalten |
+| ABORTED | Gesperrtes/offenes Ergebnis mit mindestens einem erzeugten Signal, gebuchte Ereignisse separat zählen |
+| FAILED_VALIDATION | Fehlgeschlagene Kontrolle, keine wirtschaftliche Freigabe |
+
+Stage B liefert bei Abbruch keine tägliche NAV-Reihe. Für den Teilvergleich
+ist daher ein separat geprüfter lückenloser Verlauf bis zur letzten gültigen
+Bewertung erforderlich. Ohne Nachweis bleibt der Vergleich offen.
+`common_prefix` vergleicht nur die gemeinsame Anfangsstrecke von v1, v2 und
+SPY, ohne Annualisierung. Kein Füllen, Hochrechnen oder Kürzen vollständiger
+Einzelergebnisse. Abbrüche bleiben sichtbar.
+
+## Lokale Prüfung und R3-Review
+
+Aus AiAgents mit Python 3.11, ohne Strategieausführung oder Schreibzugriffe auf Nachweise:
+
+```powershell
+.venv311/Scripts/python.exe -B -m aktien_oop.tools.check_research_metrics
+```
+
+Der Prüfer benötigt das lokale Sharadar-Verzeichnis, das Jahrespaket und die
+bestehenden Nachweise unter `artifacts/m219b` und `artifacts/m219b2`.
+Er prüft die gespeicherten Dateien gegen ihre lokalen SHA256SUMS, die Paket-ID
+und das Fondsarchiv gegen das gepinnte Inventar. Lokale Prüfsummenlisten
+setzen eine vertrauenswürdige Ablage voraus. Keine Rohdaten in Git übernehmen.
+
+Prüfschwerpunkte für Claude sind Kalender und D6, Zähler und Nenner der
+Kennzahlen, identische Benchmarkgrenzen, Abbruchschutz und die ausschließlich
+nachträgliche Segmentierung. Gegen B/2 gelten absolut 1e−8 Toleranz in der
+jeweiligen Referenzeinheit (USD, D4-Quote oder Prozentwert), Stückzahlen
+der Ereignisse und Maxima exakt. B/1 muss zweimal am 03.08.2021 nach zehn
+Buchungen abbrechen. Die Auswertung erwartet bereits geprüfte Stage-B-Nachweise.
+Sie ersetzt weder Datenfreigabe noch unabhängige Buchungsprüfung oder frische
+Wiederholung in M2.19c.4.
