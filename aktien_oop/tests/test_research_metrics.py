@@ -214,6 +214,27 @@ def test_stopped_event_prefix(evidence, field, value, reason):
     assert (report["status"], report["reason"]) == ("FAILED_VALIDATION", reason)
 
 
+@pytest.mark.parametrize("status", ["blocked", "pending"])
+@pytest.mark.parametrize("stop", ["2020-01-02", "2020-01-31", "2020-01-04", "2021-01-04"])
+def test_stop_date_without_events(evidence, status, stop):
+    r = evidence["result"]
+    r.update(status=status, daily=None, events=[], diagnostics=[dict(as_of=stop, code="stop")])
+    report = m.evaluate(**evidence)
+    assert (report["status"], report["reason"]) == ("FAILED_VALIDATION", "inconsistent stop date")
+    r["diagnostics"][0]["as_of"] = str(evidence["window"].sessions[0])
+    report = m.evaluate(**evidence)
+    assert (report["status"], report["booked"]) == ("BLOCKED_DATA", 0)
+
+
+def test_blocked_during_warmup(evidence):
+    r = evidence["result"]
+    r.update(status="blocked", daily=None, events=[], diagnostics=[dict(as_of=r["history_start"], code="stop")])
+    assert m.evaluate(**evidence)["status"] == "BLOCKED_DATA"
+    for day in ("2017-09-29", "2017-10-07"):
+        r["diagnostics"][0]["as_of"] = day
+        assert m.evaluate(**evidence)["reason"] == "inconsistent stop date"
+
+
 def test_pending_on_execution_day(evidence):
     r = evidence["result"]
     r.update(status="pending", daily=None, events=r["events"][:2],

@@ -238,6 +238,65 @@ Entsprechend für 2020 und 2022 wiederholen. Bei 2015 ist der erwartete
 Ausgang ein Fehler mit `BLOCKED_DATA` nach Ausgabe der Entwurfsprüfsummen.
 Die beiden Profilplätze 2015 bleiben im späteren Register sichtbar.
 
+## M2.19c.4 – Explorative Ergebnisse vor unabhängigem Review
+
+Sechs freigegebene Läufe und sechs frische Wiederholungen mit bytegleichen
+Ergebnisdateien je Paar. Die beiden Plätze 2015 wurden nicht ausgeführt.
+Je Profil und Jahr 10.000 USD Modellcash. D4 inklusive Erstanlage, Kosten
+in USD. Die Abbruchzeilen zeigen ausschließlich Buchungen bis zum jeweiligen
+Stopp. P/H/S zählt gebuchte PROCEED/HOLD/SELL.
+
+| Jahr | Profil | Status | P/H/S | D4 | Kosten | Netto | SPY ab Signal | Max. Drawdown |
+|---|---|---|---|---:|---:|---:|---:|---:|
+| 2015 | balanced_v1 | BLOCKED_DATA | – | – | – | – | – | – |
+| 2015 | balanced_v2 | BLOCKED_DATA | – | – | – | – | – | – |
+| 2017 | balanced_v1 | ABORTED | 12/0/0 | 428,75 % | 68,10 | – | – | – |
+| 2017 | balanced_v2 | ABORTED | 8/0/0 | 449,16 % | 69,74 | – | – | – |
+| 2020 | balanced_v1 | COMPLETE | 9/3/0 | 405,39 % | 59,72 | +10,87 % | +18,37 % | −39,23 % |
+| 2020 | balanced_v2 | COMPLETE | 9/3/0 | 550,35 % | 81,21 | +8,75 % | +18,37 % | −37,94 % |
+| 2022 | balanced_v1 | COMPLETE | 4/8/0 | 263,81 % | 37,38 | −12,09 % | −18,17 % | −19,49 % |
+| 2022 | balanced_v2 | COMPLETE | 4/8/0 | 322,22 % | 46,29 | −4,78 % | −18,17 % | −18,07 % |
+
+**Abbrüche und Evidenz (R-2, O-A).** 2017 greift zweimal
+`UNRESOLVED_HELD_RESEARCH_EVENT` bei Übernahme und Historienende.
+BCR (v1) stoppt am 28.12. trotz fortbestehender Mitgliedschaft. WFM (v2)
+stoppt am 28.08. vor dem Indexaustritt am 29.08. Kein eigenständiger
+Abbruch durch Indexaustritt. Keine Liquidation oder Bewertung am Sperrtag.
+Auch ohne Ereignisse verlangt die Auswertung bei gemeldetem Diagnosedatum
+eine zulässige Sitzung und eine bis dahin konsistente Signal- und Buchungszahl.
+Beide übernommenen Titel kamen erst nach Ankündigung der Übernahme in den
+Bestand (BCR ab Signal 31.05., WFM ab Signal 31.07.). Das deutet auf ein
+mögliches strukturelles Risiko hin, dass das Momentum-Modell dealgebundene
+Titel auswählt. Zwei Fälle belegen keinen statistisch nachgewiesenen
+systematischen Effekt.
+
+Stage B bleibt unverändert. Aus gebuchten Ereignissen separat rekonstruierte
+NAVs wurden mit M1.80 und direkter Mengen-, Cash- und Kostenrechnung bis
+27.12. bzw. 25.08. geprüft. Die lokalen Nachweise binden Dataset-ID, Vertrag,
+Profil, Start-NAV, Quelldigests und SHA-256. Nach unabhängiger R3-Nachweisprüfung
+(APPROVE) ergibt sich vom 30.12.2016 bis 25.08.2017 über 165 Bewertungen ein gemeinsamer
+Teilvergleich von +10,31 % / +11,90 % / +10,42 % (v1 / v2 / SPY).
+Keine Annualisierung. Ausdrücklich nur ein Teilperiodenvergleich, keine
+Aussage zum Gesamtjahr. Die Übernahmeprämie von WFM liegt nicht im Fenster.
+
+**Auswahlverzerrung (O-G).** Ungeklärte Abspaltungen im Warmup sperren
+bereits vor der Rangbildung je Signal 21–23 Mitglieder 2017, elf 2020 und
+13 im Jahr 2022. Solche Unternehmen fehlen auch nach Ende des Scorefensters.
+Das kann Sektormix, Querschnittsränge und Keeper verändern. Beide Profile
+teilen die Sperre, SPY bildet weiterhin den breiten Markt ab. Richtung und
+Größe des Effekts sind unbekannt. Historische Sektoren und Revisionen bleiben
+unbestätigt.
+
+**Einordnung.** HOLD beließ die Bestände in allen 22 Fällen ohne Kosten
+im Markt. 2020 verloren beide Profile im Crash mehr als SPY, 2022 verloren
+sie im Gesamtjahr weniger. v2 hielt die Zielgrenzen 9/2 bei allen 21
+PROCEED-Entscheidungen ein. v1 erreichte bis zu 35 Positionen und acht je
+Sektor. v2 gewährleistet Anzahlgrenzen, aber keine harten Kapitalgewichts-
+oder Kostengrenzen; 2022 lag sein maximales Sektorgewicht über v1. v2 hatte
+in beiden vollständigen Jahren höheren Turnover und höhere Kosten.
+Zwei vollständige Jahre erlauben keine belastbare Profilrangfolge. Lokales
+Register und Review-Anleitung unter `artifacts/m219c4/`, außerhalb von Git.
+
 ## Lokale Prüfung und R3-Review
 
 Aus AiAgents mit Python 3.11, ohne Strategieausführung oder Schreibzugriffe auf Nachweise:

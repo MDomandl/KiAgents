@@ -8,6 +8,7 @@ from aktien_oop.core_calc import _norm_sector
 from aktien_oop.historical_research import (
     HISTORICAL_PRICE_BASIS, HISTORICAL_QUANTITY_BASIS, YEARS, Window, study_window,
 )
+from aktien_oop.market_data_validation import TRADING_VENUE, trading_calendar
 
 
 def _require(ok, label):
@@ -174,9 +175,13 @@ def _stopped_bookings(result, window):
     if "booked" in result:
         _require(type(result["booked"]) is int and result["booked"] == booked, "incorrect booking count")
     stop = result["diagnostics"][0].get("as_of")
-    if stop and events:
+    if stop is not None:
         day = date.fromisoformat(stop)
-        _require(day in window.sessions and booked == sum(x < day for _, x in window.schedule)
+        # Preparation can already fail on a warmup session, before any signal.
+        warmup = (not events and window.warmup <= day < window.sessions[0]
+                  and trading_calendar(TRADING_VENUE, window.warmup, window.sessions[0],
+                                       "research_metrics").is_session(day))
+        _require((warmup or day in window.sessions) and booked == sum(x < day for _, x in window.schedule)
                  and len(events) == sum(s < day for s, _ in window.schedule), "inconsistent stop date")
     return booked
 
