@@ -1,4 +1,4 @@
-"""M2.19c.1: read-only evaluation of verified historical Stage B evidence. No strategy calls."""
+"""M2.19c.1 and M2.20.1: read-only evaluation of verified historical Stage B evidence. No strategy calls."""
 from collections import Counter
 from datetime import date
 from math import fsum, isclose, isfinite, sqrt
@@ -9,6 +9,18 @@ from aktien_oop.historical_research import (
     HISTORICAL_PRICE_BASIS, HISTORICAL_QUANTITY_BASIS, YEARS, Window, study_window,
 )
 from aktien_oop.market_data_validation import TRADING_VENUE, trading_calendar
+
+
+WEIGHT_TOL = 1e-10  # absolute tolerance for weight budgets and full-cash states
+
+
+def _all_cash(weights):
+    """Cash within WEIGHT_TOL of 1 and gross non-cash exposure within WEIGHT_TOL.
+
+    Absolute values keep offsetting negative weights from hiding residual positions.
+    """
+    return (isclose(weights.get("CASH", 0.0), 1, rel_tol=0, abs_tol=WEIGHT_TOL)
+            and fsum(abs(w) for name, w in weights.items() if name != "CASH") <= WEIGHT_TOL)
 
 
 def _require(ok, label):
@@ -48,17 +60,21 @@ def performance(days, series):
                 sharpe=fmean(returns) / sigma * sqrt(252) if sigma else None)
 
 
-def common_prefix(window, left, right, spy):
-    """Only for externally verified NAV prefixes. Never extrapolate or fill an absent session."""
-    for series in (left, right, spy):
-        _levels(window.sessions[:len(series)], series)
-    n = min(len(left), len(right), len(spy))
+def common_prefix(window, *series, names=("balanced_v1", "balanced_v2", "SPY")):
+    """Only for externally verified NAV prefixes. Never extrapolate or fill an absent session.
+
+    Positional series follow ``names``; SPY comes last. The default keeps the M2.19c pair.
+    """
+    _require(len(series) == len(names) >= 2 and names[-1] == "SPY"
+             and len(set(names)) == len(names), "comparison names")
+    for values in series:
+        _levels(window.sessions[:len(values)], values)
+    n = min(map(len, series))
     _require(n < len(window.sessions), "not a partial comparison")
     days = window.sessions[:n]
     return dict(scope="PARTIAL", purpose="strategy_research", binding_eligible=False,
                 start=str(days[0]), end=str(days[-1]), sessions=n,
-                returns={name: series[days[-1]] / series[days[0]] - 1
-                         for name, series in (("balanced_v1", left), ("balanced_v2", right), ("SPY", spy))})
+                returns={name: values[days[-1]] / values[days[0]] - 1 for name, values in zip(names, series)})
 
 
 def benchmark(window, spy):
@@ -83,7 +99,7 @@ def _portfolio(daily, events, sectors):
     for row in daily:
         weights = row["weight_drift"]["weights"]
         _require(all(isfinite(w) and w >= -1e-12 for w in weights.values())
-                 and isclose(fsum(weights.values()), 1, abs_tol=1e-10), "weight budget")
+                 and isclose(fsum(weights.values()), 1, rel_tol=0, abs_tol=WEIGHT_TOL), "weight budget")
         cash.append(weights.get("CASH", 0.0))
         by_sector, exposure = Counter(), Counter()
         for name, weight in weights.items():
@@ -108,6 +124,7 @@ def _portfolio(daily, events, sectors):
                  and isclose(slippage, b["pretrade_nav"] * d4 * .0005, rel_tol=0, abs_tol=1e-8),
                  "booking costs or NAV")
         _require(event["action"] != "HOLD" or d4 == 0, "HOLD turnover")
+        _require(event["action"] != "SELL" or _all_cash(weights), "SELL not in cash")
         turnovers.append(d4)
         fees.append(fee)
         slip.append(slippage)
@@ -128,6 +145,45 @@ def _portfolio(daily, events, sectors):
                 fees=fsum(fees), slippage=fsum(slip), costs=fsum(fees + slip),
                 cost_fraction=fsum(fees + slip) / 10000, d4=fsum(turnovers),
                 d4_ex_initial=fsum(turnovers) - (initial or 0))
+
+
+def _regime(days, events, daily, nav, spy):
+    """M2.20.1: descriptive risk-off phases, defined before the M2.20 runs.
+
+    A phase is a run of consecutive HOLD or SELL bookings. It starts at the close of
+    its first booking and ends at the last close before the next PROCEED booking
+    (re-entry) or at the last session. Model and SPY returns cover start to end,
+    so re-entry costs are excluded and reported separately. The start NAV is
+    already net of the first booking's costs; costs of later bookings in the
+    phase (e.g. a SELL after a HOLD) reduce the phase return. A SPY gain during a
+    phase is only a hint of missed market participation, never a false-signal label.
+    """
+    costs = {r["session"]: r["booking"]["fees"] + r["booking"]["slippage"]
+             for r in daily if r["booking"] is not None}
+    phases = []
+    for i, event in enumerate(events):
+        if event["action"] == "PROCEED" or (i and events[i - 1]["action"] != "PROCEED"):
+            continue
+        run = list(events[i:])
+        reentry = next((e for e in run if e["action"] == "PROCEED"), None)
+        run = run[:run.index(reentry)] if reentry else run
+        start = date.fromisoformat(event["execution_date"])
+        end = days[days.index(date.fromisoformat(reentry["execution_date"])) - 1] if reentry else days[-1]
+        span = [d for d in days if start <= d <= end]
+        phases.append(dict(start=str(start), end=str(end), closes=len(span),
+                           actions={a: sum(e["action"] == a for e in run) for a in ("HOLD", "SELL")},
+                           reentry=reentry["execution_date"] if reentry else None,
+                           model=nav[end] / nav[start] - 1, spy=spy[end] / spy[start] - 1,
+                           worst_vs_start=min(nav[d] for d in span) / nav[start] - 1,
+                           exit_costs=fsum(costs[e["execution_date"]] for e in run),
+                           reentry_costs=costs[reentry["execution_date"]] if reentry else 0.0))
+    return dict(risk_off_signals=sum(e["action"] != "PROCEED" for e in events), phases=phases,
+                reentries=sum(p["reentry"] is not None for p in phases),
+                open_at_end=bool(phases) and phases[-1]["reentry"] is None,
+                spy_gain_phases=sum(p["spy"] > 0 for p in phases),
+                cash_sessions=sum(_all_cash(r["weight_drift"]["weights"]) for r in daily),
+                exit_costs=fsum(p["exit_costs"] for p in phases),
+                reentry_costs=fsum(p["reentry_costs"] for p in phases))
 
 
 def _complete(result, window, spy, sectors, dataset_id):
@@ -156,7 +212,8 @@ def _complete(result, window, spy, sectors, dataset_id):
     return dict(status="COMPLETE", sessions=len(days), final_nav=nav[days[-1]], model=model, spy=reference,
                 excess_return=model["net_return"] - reference["primary"]["net_return"],
                 actions={a: sum(e["action"] == a for e in events) for a in actions},
-                portfolio=_portfolio(daily, {e["execution_date"]: e for e in events}, sectors))
+                portfolio=_portfolio(daily, {e["execution_date"]: e for e in events}, sectors),
+                regime=_regime(days, events, daily, nav, spy))
 
 
 def _stopped_bookings(result, window):

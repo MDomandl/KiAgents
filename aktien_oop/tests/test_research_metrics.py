@@ -66,6 +66,10 @@ def test_common_prefix_never_annualizes_or_bridges_gaps():
 
 @pytest.fixture
 def evidence():
+    return _evidence(["HOLD", "PROCEED", "HOLD", "SELL"] + ["HOLD"] * 8)
+
+
+def _evidence(actions):
     w = m.study_window(2020)
     identity = dict(dataset_id="fixture", purpose="strategy_research", binding_eligible=False,
                     price_basis=m.HISTORICAL_PRICE_BASIS, quantity_basis=m.HISTORICAL_QUANTITY_BASIS)
@@ -77,7 +81,6 @@ def evidence():
     spy = dict.fromkeys(w.sessions, 110)
     spy.update(dict(zip(w.sessions, [100, 125, 75, 120])))
     weights, nav = {"CASH": 1}, 10000
-    actions = ["HOLD", "PROCEED", "HOLD", "SELL"] + ["HOLD"] * 8
     for day in w.sessions:
         booking = None
         for (signal, execution), action in zip(w.schedule, actions):
@@ -86,7 +89,7 @@ def evidence():
             target = {"A": .6, "B": .4} if action == "PROCEED" else {}
             result["events"].append(dict(action=action, signal_as_of=str(signal), execution_date=str(day),
                                          execution_status="booked", signal_weights=weights, target_weights=target))
-            turnover = int(action != "HOLD")
+            turnover = int(action == "PROCEED" or action == "SELL" and weights != {"CASH": 1})
             booking = dict(signal_as_of=str(signal), d4_turnover=turnover, pretrade_nav=nav,
                            fees=nav * .001 * turnover, slippage=nav * .0005 * turnover)
             nav -= booking["fees"] + booking["slippage"]
@@ -245,3 +248,105 @@ def test_pending_on_execution_day(evidence):
     r["events"][-1]["execution_status"] = "booked"
     report = m.evaluate(**evidence)
     assert (report["status"], report["reason"]) == ("FAILED_VALIDATION", "inconsistent stop date")
+
+
+def test_common_prefix_names_more_profiles():
+    w = m.study_window(2022)
+    days = w.sessions
+    a, b, c = (dict(zip(days, levels)) for levels in ([100, 90], [100, 100, 80], [100, 110, 121]))
+    spy = dict(zip(days, [50, 55, 60]))
+    names = ("balanced_v1", "conservative_v1", "offensive_v1", "SPY")
+    partial = m.common_prefix(w, a, b, c, spy, names=names)
+    assert (partial["sessions"], partial["end"]) == (2, str(days[1]))
+    assert partial["returns"] == pytest.approx(dict(balanced_v1=-.1, conservative_v1=0, offensive_v1=.1, SPY=.1))
+    for bad in (names[:3], ("SPY", *names[1:3], "balanced_v1"), ("x", "x", "x", "SPY")):
+        with pytest.raises(ValueError, match="comparison names"):
+            m.common_prefix(w, a, b, c, spy, names=bad)
+
+
+def test_regime_phases_hold_then_sell(evidence):
+    w, regime = evidence["window"], m.evaluate(**evidence)["regime"]
+    x = [x for _, x in w.schedule]
+    before = lambda day: w.sessions[w.sessions.index(day) - 1]
+    first, second = regime["phases"]
+    assert (first["start"], first["end"], first["reentry"]) == (str(x[0]), str(before(x[1])), str(x[1]))
+    assert first["actions"] == dict(HOLD=1, SELL=0)
+    assert (first["model"], first["worst_vs_start"]) == (0, 0)
+    assert first["spy"] == pytest.approx(110 / 125 - 1)
+    assert (first["exit_costs"], first["reentry_costs"]) == pytest.approx((0, 15))
+    assert (second["start"], second["end"], second["reentry"]) == (str(x[2]), str(w.sessions[-1]), None)
+    assert second["actions"] == dict(HOLD=9, SELL=1)
+    assert second["closes"] == len(w.sessions) - w.sessions.index(x[2])
+    assert second["model"] == second["worst_vs_start"] == pytest.approx(-.0015)
+    assert (second["spy"], second["exit_costs"], second["reentry_costs"]) == pytest.approx((0, 9985 * .0015, 0))
+    assert (regime["risk_off_signals"], regime["reentries"], regime["open_at_end"]) == (11, 1, True)
+    assert regime["spy_gain_phases"] == 0
+    assert regime["cash_sessions"] == w.sessions.index(x[1]) + len(w.sessions) - w.sessions.index(x[3])
+    assert (regime["exit_costs"], regime["reentry_costs"]) == pytest.approx((9985 * .0015, 15))
+    evidence["spy"][before(x[1])] = 150
+    assert m.evaluate(**evidence)["regime"]["spy_gain_phases"] == 1
+
+
+def test_regime_sell_round_trip_and_always_invested():
+    evidence = _evidence(["PROCEED", "SELL", "SELL", "PROCEED"] + ["PROCEED"] * 8)
+    w, report = evidence["window"], m.evaluate(**evidence)
+    x = [x for _, x in w.schedule]
+    regime = report["regime"]
+    (phase,) = regime["phases"]
+    assert (phase["start"], phase["reentry"], phase["actions"]) == (str(x[1]), str(x[3]), dict(HOLD=0, SELL=2))
+    assert phase["model"] == phase["worst_vs_start"] == phase["spy"] == 0
+    nav = 10000 * .9985
+    assert (phase["exit_costs"], phase["reentry_costs"]) == pytest.approx((nav * .0015, nav * .9985 * .0015))
+    assert (regime["reentries"], regime["open_at_end"], regime["spy_gain_phases"]) == (1, False, 0)
+    assert regime["cash_sessions"] == 1 + w.sessions.index(x[3]) - w.sessions.index(x[1])
+    assert report["portfolio"]["d4"] == 11
+    invested = m.evaluate(**_evidence(["PROCEED"] * 12))["regime"]
+    assert (invested["risk_off_signals"], invested["phases"], invested["cash_sessions"]) == (0, [], 1)
+    assert invested["open_at_end"] is False
+
+
+def test_sell_must_end_in_cash(evidence):
+    w, r = evidence["window"], evidence["result"]
+    row = r["daily"][w.sessions.index(w.schedule[3][1])]
+    row["weight_drift"]["weights"] = {"A": .5, "CASH": .5}
+    report = m.evaluate(**evidence)
+    assert (report["status"], report["reason"]) == ("FAILED_VALIDATION", "SELL not in cash")
+    assert "regime" not in report
+
+
+@pytest.mark.parametrize("eps,ok", [(5e-11, True), (5e-10, False)])
+def test_weight_budget_uses_absolute_tolerance_only(evidence, eps, ok):
+    w, r = evidence["window"], evidence["result"]
+    row = r["daily"][w.sessions.index(w.schedule[1][1]) + 1]
+    row["weight_drift"]["weights"] = {"A": .6, "B": .4 + eps}
+    report = m.evaluate(**evidence)
+    assert report["status"] == ("COMPLETE" if ok else "FAILED_VALIDATION")
+    assert ok or report["reason"] == "weight budget"
+
+
+@pytest.mark.parametrize("eps,ok", [(5e-11, True), (5e-10, False)])
+def test_one_cash_tolerance_for_sell_and_cash_sessions(evidence, eps, ok):
+    w, r = evidence["window"], evidence["result"]
+    baseline = m.evaluate(**evidence)["regime"]["cash_sessions"]
+    near_cash = lambda: {"CASH": 1 - eps, "A": eps}
+    r["daily"][1]["weight_drift"]["weights"] = near_cash()
+    counted = m.evaluate(**evidence)["regime"]["cash_sessions"]
+    assert counted == baseline - (not ok)
+    r["daily"][w.sessions.index(w.schedule[3][1])]["weight_drift"]["weights"] = near_cash()
+    report = m.evaluate(**evidence)
+    if ok:
+        assert report["status"] == "COMPLETE" and report["regime"]["cash_sessions"] == baseline
+    else:
+        assert (report["status"], report["reason"]) == ("FAILED_VALIDATION", "SELL not in cash")
+
+
+@pytest.mark.parametrize("weights", [{"CASH": 1 - 8e-11, "A": 1.6e-10},
+                                     {"CASH": 1, "A": 1.005e-10, "B": -1e-12}])
+def test_residual_position_is_not_cash(evidence, weights):
+    w, r = evidence["window"], evidence["result"]
+    baseline = m.evaluate(**evidence)["regime"]["cash_sessions"]
+    r["daily"][1]["weight_drift"]["weights"] = dict(weights)
+    assert m.evaluate(**evidence)["regime"]["cash_sessions"] == baseline - 1
+    r["daily"][w.sessions.index(w.schedule[3][1])]["weight_drift"]["weights"] = dict(weights)
+    report = m.evaluate(**evidence)
+    assert (report["status"], report["reason"]) == ("FAILED_VALIDATION", "SELL not in cash")
