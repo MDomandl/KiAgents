@@ -141,6 +141,21 @@ fachlich abgeschlossen. Die Ergebnisse bleiben `purpose=strategy_research`,
 (AiAgents 260, automation-agents 686). Die Git-Integration dieses
 Dokumentationsstands steht unter menschlichem Vorbehalt.
 
+**Wirtschaftliches Projektziel.** Das langfristige Ziel ist eine Überrendite
+gegenüber einer passiven Indexanlage nach Handelskosten bei vertretbarem
+Risiko. Dieses Ziel ist bislang nicht nachgewiesen. M2 ist als explorative
+Strategie- und Risikoqualifikation abgeschlossen, nicht als wirtschaftlicher
+Eignungsnachweis. Für eine spätere wirtschaftliche Qualifikation vorgemerkt:
+
+- Index Buy & Hold
+- Index mit SMA200-Regimesteuerung
+- Momentum ohne Regimefilter
+- Momentum mit Regimefilter
+- Validierung auf bisher nicht verwendeten Zeiträumen
+
+M3 kann unabhängig davon als Prototyp entwickelt werden. Die wirtschaftliche
+Qualifikation bleibt Voraussetzung für die Freigabe zur realen Nutzung.
+
 ## Übergabe an M3
 
 **Fachlich.** Ziel ist die geplante Überführung von `balanced_v2` in BT/RUN.

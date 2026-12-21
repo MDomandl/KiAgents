@@ -158,3 +158,11 @@ Regressionsreferenz für den Abschluss: 946 bestandene Tests (AiAgents 260,
 `automation-agents` 686) mit Python 3.11.9 und isolierten Testausgaben.
 M2 ist fachlich abgenommen. Die Git-Integration erfordert eine gesonderte
 menschliche Freigabe.
+
+Das langfristige wirtschaftliche Projektziel ist eine Überrendite gegenüber
+einer passiven Indexanlage nach Handelskosten bei vertretbarem Risiko. Es ist
+bislang nicht nachgewiesen. M2 ist kein wirtschaftlicher Eignungsnachweis. Die
+vorgemerkte wirtschaftliche Qualifikation (siehe
+[M2.20.3](m220-qualification.md#m2203--entscheidungen-und-abnahme-von-m2))
+bleibt Voraussetzung für die Freigabe zur realen Nutzung. M3 kann unabhängig
+davon als Prototyp entwickelt werden.
