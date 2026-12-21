@@ -135,3 +135,26 @@ Zielgewicht von 43,75 % und ein Vorhandelsgewicht von 68,75 %. Bei Vorhandels-NA
 5,99775. Der Nullkostenvergleich hält für den Bewertungseffekt die Entscheidungen
 konstant und vergleicht für den Strategieeffekt zwei Ziele im Driftmodell. Ein
 separater Lauf mit Kosten misst die Kostenwirkung bei derselben Zielentscheidung.
+
+## M2 · Abschluss der Strategie- und Risikoqualifikation
+
+M2.18 bis M2.20 qualifizierten Daten, Stage B und die Profile explorativ
+an historischen Marktphasen. Einzelheiten stehen in
+[M2.19c](m219c-study.md) und [M2.20](m220-qualification.md). Das
+unabhängige R3-Ergebnisreview von M2.20.2 endete einschließlich aller
+Nachbesserungen mit APPROVE.
+
+- `balanced_v2` bleibt wegen seiner verbindlichen Anzahlgrenzen bevorzugter
+  Produktkandidat.
+- Die V1-Profile bleiben Forschungsreferenzen, ohne wirtschaftliche Rangfolge.
+- E3 bis E5 gelten unverändert. Weitere historische Untersuchungen sind
+  zurückgestellt.
+- Die operative BT/RUN-Integration von V2 wird in M3 geplant (siehe
+  [Übergabe an M3](m220-qualification.md#übergabe-an-m3)).
+- Alle Ergebnisse sind `strategy_research` mit `binding_eligible=false`. Es gibt
+  keine Freigabe für reale Anlageentscheidungen oder automatischen Handel.
+
+Regressionsreferenz für den Abschluss: 946 bestandene Tests (AiAgents 260,
+`automation-agents` 686) mit Python 3.11.9 und isolierten Testausgaben.
+M2 ist fachlich abgenommen. Die Git-Integration erfordert eine gesonderte
+menschliche Freigabe.
