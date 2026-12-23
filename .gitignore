@@ -1,0 +1,5 @@
+# Lokaler Marktdaten-Cache und lokale Assistentendaten (M3.30 MR1)
+aktien_oop/data_cache/
+assistant.db
+assistant.db-wal
+assistant.db-shm
