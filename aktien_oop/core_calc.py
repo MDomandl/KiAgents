@@ -388,6 +388,7 @@ def select_topk_buffer(
     sectors: Dict[str, str],
     p: CalcParams,
     prev_holdings: Optional[Iterable[str]] = None,
+    trace: Optional[dict] = None,
 ) -> Sequence[str]:
     """
     Top-K Auswahl mit Turnover-Buffer (BT-kompatibel):
@@ -395,7 +396,14 @@ def select_topk_buffer(
       2) 'Keepers' = vorherige Holdings, deren Rang <= top_k + buffer_k
       3) fülle mit besten Resten auf top_k auf
       4) Sektor-Limits werden in beiden Schritten erzwungen
+
+    ``trace`` (optional) only records the decisions taken below; it never
+    changes them (M3.30 selection evidence).
     """
+    def note(ticker, **values):
+        if trace is not None:
+            trace.setdefault("decisions", {}).setdefault(ticker, {}).update(values)
+
     if prev_holdings is None:
         prev_holdings = []
 
@@ -412,12 +420,31 @@ def select_topk_buffer(
     top_k = int(p.top_k)
     buf_k = max(int(p.buffer_k or 0), 0)
     cutoff = top_k + buf_k
+    if trace is not None:
+        trace["ranks"] = {ticker: int(rank) for ticker, rank in ranks.items()}
+        trace["cutoff"] = cutoff
     if isinstance(p, BalancedV2Params):
         held = set(prev_holdings)
         prev_holdings = [ticker for ticker in s.index if ticker in held]
+        if trace is not None:
+            trace["held"] = sorted(str(ticker) for ticker in held)
 
     picked: list[str] = []
     per_sec: Dict[str,int] = {}
+    if trace is not None:
+        prev_holdings = list(prev_holdings)
+        for t in prev_holdings:
+            if t in s.index:
+                note(t, in_buffer=int(ranks[t]) <= cutoff)
+
+    def keepers_full():
+        # Trace only: in-buffer holdings left unconsidered because top_k is full.
+        if trace is None:
+            return
+        for t in prev_holdings:
+            if (t in s.index and t not in picked and int(ranks[t]) <= cutoff
+                    and "keeper_outcome" not in trace.get("decisions", {}).get(t, {})):
+                note(t, keeper_outcome="top_k_full")
 
     # 1) Keepers: frühere Holdings, die innerhalb des Buffers liegen
     for t in prev_holdings:
@@ -426,21 +453,29 @@ def select_topk_buffer(
         if int(ranks[t]) <= cutoff:
             sec = _norm_sector(sectors.get(t))  # None, wenn unbekannt
             if sec is None and p.use_sector_limits and p.max_per_sector:
+                note(t, keeper_outcome="unknown_sector")
                 continue
 
             # Alles was "unbekannt" ist, soll NICHT sektor-limitiert werden
             if sec is None or str(sec).strip().upper() in ("", "UNKNOWN", "N/A", "NA", "NONE"):
                 picked.append(t)
+                note(t, picked="keeper", position=len(picked))
                 if len(picked) >= top_k:
+                    keepers_full()
                     return picked
             else:
                 if _sector_ok(per_sec, sec, p):
                     picked.append(t)
                     per_sec[sec] = per_sec.get(sec, 0) + 1
+                    note(t, picked="keeper", position=len(picked))
                     if len(picked) >= top_k:
+                        keepers_full()
                         return picked
+                else:
+                    note(t, keeper_outcome="sector_limit")
 
                 if len(picked) >= top_k:
+                    keepers_full()
                     return picked  # fertig
 
     # 2) Mit besten Resten auffüllen (unter Wahrung der Limits)
@@ -449,19 +484,24 @@ def select_topk_buffer(
             continue
         sec = _norm_sector(sectors.get(t))  # None, wenn unbekannt
         if sec is None and p.use_sector_limits and p.max_per_sector:
+            note(t, fill_outcome="unknown_sector")
             continue
 
         # Alles was "unbekannt" ist, soll NICHT sektor-limitiert werden
         if sec is None or str(sec).strip().upper() in ("", "UNKNOWN", "N/A", "NA", "NONE"):
             picked.append(t)
+            note(t, picked="fill", position=len(picked))
             if len(picked) >= top_k:
                 return picked if len(picked) >= top_k else picked
         else:
             if _sector_ok(per_sec, sec, p):
                 picked.append(t)
                 per_sec[sec] = per_sec.get(sec, 0) + 1
+                note(t, picked="fill", position=len(picked))
                 if len(picked) >= top_k:
                     return picked
+            else:
+                note(t, fill_outcome="sector_limit")
 
             if len(picked) >= top_k:
                 break
@@ -619,7 +659,9 @@ def compute_scores(close: pd.DataFrame, p: CalcParams) -> pd.Series:
     return score_adj
 
 
-def apply_filters(scores: pd.Series, prices: pd.DataFrame, p: CalcParams) -> pd.Index:
+def apply_filters(scores: pd.Series, prices: pd.DataFrame, p: CalcParams,
+                  trace: Optional[dict] = None) -> pd.Index:
+    """``trace`` (optional) records the gap check; it never changes the result."""
     keep = scores.dropna().index
 
     # Close-Matrix (wie oben)
@@ -632,6 +674,9 @@ def apply_filters(scores: pd.Series, prices: pd.DataFrame, p: CalcParams) -> pd.
         ret1d = close.pct_change().iloc[-1]
         gap_mask = ret1d.abs() > gap_thr
         keep = keep.difference(gap_mask[gap_mask].index)
+        if trace is not None:
+            trace["return_1d"] = {str(t): float(r) for t, r in ret1d.items()}
+            trace["gap_excluded"] = [str(t) for t in gap_mask[gap_mask].index]
 
     # optionale Preis/Volumen-Grenzen (falls du sie weiterhin nutzen willst)
     min_px = float(getattr(p, "min_price", 0.0) or 0.0)
@@ -696,7 +741,9 @@ def _apply_friction_eps(
     p: CalcParams,
     *,
     before_normalization: Optional[Dict[str, float]] = None,
+    trace: Optional[dict] = None,
 ) -> Dict[str, float]:
+    # ``trace`` (optional) records which old weights were kept; it never changes them.
     eps = trade_number(p.friction_eps, p.as_of, "friction_eps")
     if eps <= 0.0 or not prev_weights:
         if before_normalization is not None:
@@ -715,6 +762,8 @@ def _apply_friction_eps(
         if qualified and math.isclose(delta, eps, rel_tol=0, abs_tol=math.ulp(1.0)):
             eligible = False
         kept_weight = old_weight if eligible and delta < eps else new_weight
+        if trace is not None:
+            trace[ticker] = {"kept_old": eligible and delta < eps, "delta": delta}
         if kept_weight > 0.0:
             merged[ticker] = kept_weight
 
@@ -901,6 +950,79 @@ def _check_proceed(weights, candidates, sectors, p: BalancedV2Params):
         raise DataQualityError([quality_issue("INVALID_PROCEED_TARGET", p.as_of, "portfolio_selection")])
 
 
+SELECTION_EVIDENCE_VERSION = 1
+
+
+def _selection_evidence(universe, held, diagnostics, prices_eff, scores, sectors, names, candidates,
+                        weights, prev_weights, filter_trace, selection_trace, friction_trace, p):
+    """Assemble the balanced_v2 selection evidence from the traces recorded above.
+
+    No rule is evaluated here: every status comes from a decision that the
+    data check, the gap filter, the buffer selection, the nine-name cut
+    (``names[:max_active_names]``) or the friction step actually took.
+    Statuses: data_excluded, no_score, gap_excluded, selected, cut_after_nine,
+    sector_blocked, below_cut. ``held`` is the keeper input of the buffer
+    selection; ``previous_weight`` comes from ``prev_weights``.
+    """
+    decisions = selection_trace.get("decisions", {})
+    ranks = selection_trace.get("ranks", {})
+    keeper_input = set(selection_trace.get("held", held))
+    gap = set(filter_trace.get("gap_excluded", ()))
+    returns = filter_trace.get("return_1d", {})
+    codes = {}
+    for issue in diagnostics:
+        if issue.get("ticker") is not None:
+            codes.setdefault(str(issue["ticker"]), []).append(issue["code"])
+    evidence = {}
+    for ticker in dict.fromkeys([*map(str, universe), *sorted(held | keeper_input)]):
+        decision = decisions.get(ticker, {})
+        friction = friction_trace.get(ticker, {})
+        score = scores.get(ticker) if ticker in scores.index else None
+        entry = {
+            "sector": _norm_sector(sectors.get(ticker)),
+            "held": ticker in keeper_input,
+            "previous_weight": float((prev_weights or {}).get(ticker, 0.0)),
+            "score": None if score is None or pd.isna(score) else float(score),
+            "rank": ranks.get(ticker),
+            "return_1d": returns.get(ticker),
+            "codes": codes.get(ticker, []),
+            "in_buffer": decision.get("in_buffer"),
+            "keeper_outcome": decision.get("keeper_outcome"),
+            "picked": decision.get("picked"),
+            "position": decision.get("position"),
+            "sector_blocked": "sector_limit" in (decision.get("keeper_outcome"), decision.get("fill_outcome")),
+            "candidate_weight": candidates.get(ticker),
+            "final_weight": weights.get(ticker),
+            # Old weight kept by friction although the candidate weight differed.
+            "friction_kept": bool(friction.get("kept_old") and friction.get("delta", 0.0) > 0.0),
+        }
+        if ticker not in prices_eff.columns:
+            status = "data_excluded"
+        elif ticker not in scores.index or pd.isna(scores[ticker]):
+            status = "no_score"
+        elif ticker in gap:
+            status = "gap_excluded"
+        elif ticker in candidates:
+            status = "selected"
+        elif decision.get("picked"):
+            status = "cut_after_nine"
+        elif entry["sector_blocked"]:
+            status = "sector_blocked"
+        else:
+            status = "below_cut"
+        entry["status"] = status
+        evidence[ticker] = entry
+    return {
+        "version": SELECTION_EVIDENCE_VERSION,
+        "contract": BALANCED_V2,
+        "as_of": str(p.as_of)[:10],
+        "rules": {"top_k": p.top_k, "buffer_k": p.buffer_k, "buffer_cutoff": selection_trace.get("cutoff"),
+                  "max_active_names": p.max_active_names, "max_per_sector": p.max_per_sector,
+                  "gap_filter": p.gap_filter, "friction_eps": p.friction_eps},
+        "candidates": evidence,
+    }
+
+
 def calculate_portfolio(
     universe: Sequence[str],
     p: CalcParams,
@@ -1008,10 +1130,12 @@ def calculate_portfolio(
         df = pd.DataFrame({"ticker": s.index, "score": s.values})
         df.to_csv(out, index=False)
 
-    keep    = apply_filters(scores, prices_eff, p)
+    filter_trace = {} if qualified else None
+    selection_trace = {} if qualified else None
+    keep    = apply_filters(scores, prices_eff, p, trace=filter_trace)
 
     if prev_holdings is not None:
-        names = select_topk_buffer(scores, keep, sectors, p, prev_holdings=prev_holdings)
+        names = select_topk_buffer(scores, keep, sectors, p, prev_holdings=prev_holdings, trace=selection_trace)
     else:
         names = select_topk(scores, keep, sectors, p)
     if not names:
@@ -1050,9 +1174,13 @@ def calculate_portfolio(
 
     if qualified:
         candidates = weights
-        weights = _apply_friction_eps(candidates, prev_weights, p)
+        friction_trace = {}
+        weights = _apply_friction_eps(candidates, prev_weights, p, trace=friction_trace)
         _check_proceed(weights, candidates, sectors, p)
         scores.attrs["candidate_weights"] = candidates
+        scores.attrs["selection_evidence"] = _selection_evidence(
+            universe, held, diagnostics, prices_eff, scores, sectors, names, candidates, weights,
+            prev_weights, filter_trace, selection_trace, friction_trace, p)
     elif getattr(p, "dump_weights", False):
         before_friction = weights
         after_friction = {}
