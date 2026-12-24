@@ -1,20 +1,23 @@
 """SQLite repository for the assistant (R2).
 
-Local file, stdlib ``sqlite3`` only. Revisions, settings versions and
-strategy assignments are append-only, enforced by triggers. Writes use
+Local file, stdlib ``sqlite3`` only. Revisions, settings versions, strategy
+assignments, evaluation records, proposals, editing events and
+invalidations are append-only, enforced by triggers. Writes use
 ``BEGIN IMMEDIATE`` and compare the expected predecessor (compare-and-swap),
 so a concurrent writer is rejected instead of silently overwritten. The
 schema is versioned with ``PRAGMA user_version`` and migrated forward only.
 """
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import sqlite3
-from typing import Callable
+from types import MappingProxyType
+from typing import Callable, Mapping
 
 from .holdings import (
     RESERVED_ORIGINS, Area, Depot, DepotSettings, HoldingsContent, HoldingsRevision, StrategyAssignment,
@@ -176,7 +179,188 @@ _MIGRATIONS = (
     """ for table, keys in _INSERT_KEYS.items())
     ,
 )
+
+
+def _append_only_guards(tables: dict[str, tuple[str, ...]]) -> str:
+    return "".join(
+        f"""
+    CREATE TRIGGER {table}_no_update BEFORE UPDATE ON {table}
+        BEGIN SELECT RAISE(ABORT, 'APPEND_ONLY: {table}'); END;
+    CREATE TRIGGER {table}_no_delete BEFORE DELETE ON {table}
+        BEGIN SELECT RAISE(ABORT, 'APPEND_ONLY: {table}'); END;
+    CREATE TRIGGER {table}_no_replace BEFORE INSERT ON {table}
+        WHEN EXISTS (SELECT 1 FROM {table} WHERE {' AND '.join(f'{k} = NEW.{k}' for k in keys)})
+        BEGIN SELECT RAISE(ABORT, 'APPEND_ONLY: {table} key exists'); END;
+    """ for table, keys in tables.items())
+
+
+EDITING_STATUSES = ("open", "partial", "complete", "discarded")
+EVALUATION_KINDS = ("proposal", "simulation")
+SUCCESSFUL_STATUSES = ("action_required", "no_change")
+_EDITING_SQL = ", ".join(f"'{status}'" for status in EDITING_STATUSES)
+
+_MIGRATIONS += (
+    # v2 (MR5): evaluation records, proposals and the editing event log. Every
+    # record is canonical JSON with SHA-256; key fields are columns for queries.
+    f"""
+    CREATE TABLE evaluations (
+        depot_id TEXT NOT NULL REFERENCES depots(depot_id),
+        evaluation_no INTEGER NOT NULL CHECK (evaluation_no >= 1),
+        kind TEXT NOT NULL CHECK (kind IN ('proposal', 'simulation')),
+        status TEXT NOT NULL,
+        revision_no INTEGER,
+        settings_version INTEGER NOT NULL,
+        assignment_no INTEGER,
+        signal_day TEXT,
+        valuation_date TEXT,
+        target_id TEXT,
+        target_provisional INTEGER NOT NULL CHECK (target_provisional IN (0, 1)),
+        target_origin INTEGER,
+        code_sha256 TEXT NOT NULL,
+        record TEXT NOT NULL,
+        record_sha256 TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (depot_id, evaluation_no),
+        CHECK ((target_id IS NULL) = (target_origin IS NULL)),
+        CHECK (target_origin IS NULL OR target_origin <= evaluation_no),
+        FOREIGN KEY (depot_id, revision_no) REFERENCES holding_revisions(depot_id, revision_no),
+        FOREIGN KEY (depot_id, settings_version) REFERENCES depot_settings_versions(depot_id, version_no),
+        FOREIGN KEY (depot_id, assignment_no) REFERENCES strategy_assignments(depot_id, assignment_no),
+        FOREIGN KEY (depot_id, target_origin) REFERENCES evaluations(depot_id, evaluation_no)
+    ) WITHOUT ROWID;
+    CREATE TABLE proposals (
+        depot_id TEXT NOT NULL,
+        evaluation_no INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (depot_id, evaluation_no),
+        FOREIGN KEY (depot_id, evaluation_no) REFERENCES evaluations(depot_id, evaluation_no)
+    ) WITHOUT ROWID;
+    CREATE TABLE proposal_events (
+        depot_id TEXT NOT NULL,
+        evaluation_no INTEGER NOT NULL,
+        event_no INTEGER NOT NULL CHECK (event_no >= 1),
+        status TEXT NOT NULL CHECK (status IN ({_EDITING_SQL})),
+        note TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (depot_id, evaluation_no, event_no),
+        FOREIGN KEY (depot_id, evaluation_no) REFERENCES proposals(depot_id, evaluation_no)
+    ) WITHOUT ROWID;
+    CREATE TABLE invalidations (
+        invalidation_no INTEGER PRIMARY KEY CHECK (invalidation_no >= 1),
+        depot_id TEXT,
+        evaluation_no INTEGER,
+        code_sha256 TEXT,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        CHECK ((depot_id IS NOT NULL AND evaluation_no IS NOT NULL AND code_sha256 IS NULL)
+            OR (depot_id IS NULL AND evaluation_no IS NULL AND code_sha256 IS NOT NULL)),
+        FOREIGN KEY (depot_id, evaluation_no) REFERENCES evaluations(depot_id, evaluation_no)
+    ) WITHOUT ROWID;
+    CREATE TRIGGER proposals_require_action BEFORE INSERT ON proposals
+        WHEN NOT EXISTS (SELECT 1 FROM evaluations WHERE depot_id = NEW.depot_id
+                         AND evaluation_no = NEW.evaluation_no AND kind = 'proposal' AND status = 'action_required')
+        BEGIN SELECT RAISE(ABORT, 'NOT_A_PROPOSAL'); END;
+    """
+    + _append_only_guards({
+        "evaluations": ("depot_id", "evaluation_no"),
+        "proposals": ("depot_id", "evaluation_no"),
+        "proposal_events": ("depot_id", "evaluation_no", "event_no"),
+        "invalidations": ("invalidation_no",),
+    }),
+)
 SCHEMA_VERSION = len(_MIGRATIONS)
+
+
+def _readonly(value):
+    if isinstance(value, dict):
+        return MappingProxyType({key: _readonly(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_readonly(item) for item in value)
+    return value
+
+
+def record_text(record: dict) -> str:
+    """Canonical JSON of a record; non-finite numbers are refused (they must be encoded first)."""
+    return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+@dataclass(frozen=True)
+class StoredEvaluation:
+    """An immutable evaluation record as stored (M-09): the content never changes later."""
+
+    depot_id: str
+    evaluation_no: int
+    kind: str
+    status: str
+    created_at: str
+    record_sha256: str
+    record: Mapping
+    # Evaluation that froze the target. Store metadata beside the record (not in its hash),
+    # protected by triggers, CHECK and foreign key and checked for consistency on load.
+    target_origin: int | None = None
+
+    @property
+    def successful(self) -> bool:
+        return self.status in SUCCESSFUL_STATUSES
+
+
+@dataclass(frozen=True)
+class ProposalEvent:
+    event_no: int
+    status: str
+    note: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class Invalidation:
+    """A deliberate declaration that results are invalid (F1(g)): one record or one code version."""
+
+    invalidation_no: int
+    depot_id: str | None
+    evaluation_no: int | None
+    code_sha256: str | None
+    reason: str
+    created_at: str
+
+
+def _evaluation_columns(record: Mapping) -> dict:
+    """Key columns as derived from the record; stored columns must always match them (MR5-04)."""
+    holdings, assignment = record.get("holdings"), record.get("assignment")
+    frozen, dates, valuation = record.get("frozen_target"), record.get("dates"), record.get("valuation")
+    return {
+        "depot_id": record.get("depot_id"),
+        "kind": record["kind"],
+        "status": record["status"],
+        "revision_no": holdings["revision_no"] if holdings else None,
+        "settings_version": record["settings"]["version_no"],
+        "assignment_no": assignment["assignment_no"] if assignment else None,
+        "signal_day": dates["signal_day"] if dates else None,
+        "valuation_date": valuation.get("valuation_date") if valuation else None,
+        "target_id": frozen["target_id"] if frozen else None,
+        "target_provisional": int(bool(frozen and frozen["provisional"])),
+        "code_sha256": code_version_id(record["code_version"]),
+    }
+
+
+def code_version_id(version: Mapping) -> str:
+    """Identity of a whole code version: sources, record schema and library versions (F1(g))."""
+    return _sha(record_text(_plain_dict(version)))
+
+
+def _plain_dict(value):
+    if isinstance(value, Mapping):
+        return {key: _plain_dict(item) for key, item in value.items()}
+    return value
+
+
+def _reason(reason) -> str:
+    if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
+        raise AssistantInputError("INVALIDATION_REASON_REQUIRED", "reason")
+    return reason.strip()
+
+
+_FROM_RECORD = object()
 
 
 def _utc_now() -> str:
@@ -448,6 +632,234 @@ class Repository:
         numbers = [r[0] for r in self._db.execute("SELECT revision_no FROM holding_revisions WHERE depot_id = ? "
                                                    "ORDER BY revision_no", (depot_id,))]
         return [self._load_revision(self._db, depot_id, n) for n in numbers]
+
+    # -- evaluation records, proposals, editing (MR5) ---------------------
+    def _basis(self, db, depot_id) -> tuple:
+        return tuple(db.execute(f"SELECT MAX({column}) FROM {table} WHERE depot_id = ?", (depot_id,)).fetchone()[0]
+                     for table, column in (("holding_revisions", "revision_no"),
+                                           ("depot_settings_versions", "version_no"),
+                                           ("strategy_assignments", "assignment_no")))
+
+    def append_evaluation(self, depot_id: str, record: dict, *, latest_assignment_no=_FROM_RECORD,
+                          reused_from: int | None = None) -> tuple[StoredEvaluation, bool]:
+        """Store one evaluation record. Returns ``(stored, created)``.
+
+        The record must have been computed on the current holdings revision
+        and settings version, with ``latest_assignment_no`` as the newest
+        strategy assignment seen (default: the record's own, which may be an
+        earlier, still effective one; MR5-01). Otherwise the basis changed
+        meanwhile and ``ConcurrentUpdateError`` is raised. ``reused_from``
+        names the stored evaluation whose frozen target this record reuses,
+        so the target keeps its origin across records. Repeating the latest
+        record unchanged is a no-op unless that record was invalidated; a
+        record of an invalidated code version is refused.
+        """
+        text = record_text(record)
+        digest = _sha(text)
+        if record.get("depot_id") != depot_id:
+            raise AssistantInputError("FOREIGN_DEPOT", "depot_id", str(record.get("depot_id")))
+        if record["kind"] not in EVALUATION_KINDS:
+            raise AssistantInputError("INVALID_EVALUATION_KIND", "kind", repr(record["kind"]))
+        columns = _evaluation_columns(record)
+        holdings = record.get("holdings")
+        if latest_assignment_no is _FROM_RECORD:
+            latest_assignment_no = columns["assignment_no"]
+        expected = (columns["revision_no"], columns["settings_version"], latest_assignment_no)
+        with self._write() as db:
+            self._require_depot(db, depot_id)
+            current = self._basis(db, depot_id)
+            if current != expected:
+                raise ConcurrentUpdateError(depot_id, expected, current)
+            if holdings and self._load_revision(db, depot_id, columns["revision_no"]).content_sha256 != \
+                    holdings["content_sha256"]:
+                raise ConcurrentUpdateError(depot_id, holdings["content_sha256"], "changed revision content")
+            if db.execute("SELECT 1 FROM invalidations WHERE code_sha256 = ?", (columns["code_sha256"],)).fetchone():
+                raise AssistantInputError("CODE_VERSION_INVALIDATED", "code_version", columns["code_sha256"])
+            latest = db.execute("SELECT evaluation_no, record_sha256 FROM evaluations WHERE depot_id = ? "
+                                "ORDER BY evaluation_no DESC LIMIT 1", (depot_id,)).fetchone()
+            if (latest is not None and latest["record_sha256"] == digest
+                    and latest["evaluation_no"] not in self.invalidations(depot_id)):
+                return self._load_evaluation(db, depot_id, latest["evaluation_no"]), False
+            number = (latest["evaluation_no"] if latest else 0) + 1
+            origin = None
+            if columns["target_id"] is not None:
+                origin = number
+                if reused_from is not None:
+                    source = db.execute("SELECT target_id, target_origin FROM evaluations WHERE depot_id = ? "
+                                        "AND evaluation_no = ?", (depot_id, reused_from)).fetchone()
+                    if source is None or source["target_id"] != columns["target_id"]:
+                        raise AssistantInputError("INVALID_TARGET_ORIGIN", "reused_from", str(reused_from))
+                    origin = source["target_origin"]
+            elif reused_from is not None:
+                raise AssistantInputError("INVALID_TARGET_ORIGIN", "reused_from", str(reused_from))
+            created_at = self._clock()
+            db.execute("INSERT INTO evaluations(depot_id, evaluation_no, kind, status, revision_no, settings_version, "
+                       "assignment_no, signal_day, valuation_date, target_id, target_provisional, target_origin, "
+                       "code_sha256, record, record_sha256, created_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (depot_id, number, columns["kind"], columns["status"], columns["revision_no"],
+                        columns["settings_version"], columns["assignment_no"], columns["signal_day"],
+                        columns["valuation_date"], columns["target_id"], columns["target_provisional"], origin,
+                        columns["code_sha256"], text, digest, created_at))
+            if columns["kind"] == "proposal" and columns["status"] == "action_required":
+                db.execute("INSERT INTO proposals(depot_id, evaluation_no, created_at) VALUES (?, ?, ?)",
+                           (depot_id, number, created_at))
+            return self._load_evaluation(db, depot_id, number), True
+
+    def _load_evaluation(self, db, depot_id, evaluation_no) -> StoredEvaluation:
+        row = db.execute("SELECT * FROM evaluations WHERE depot_id = ? AND evaluation_no = ?",
+                         (depot_id, evaluation_no)).fetchone()
+        if row is None:
+            raise NotFoundError(f"{depot_id}/evaluation {evaluation_no}")
+        label = f"evaluation {depot_id}#{evaluation_no}"
+        record = self._checked_record(row, label)
+        try:
+            columns = _evaluation_columns(record)
+        except (KeyError, TypeError, AttributeError):
+            raise RuntimeError(f"CORRUPT_RECORD: {label}") from None
+        if any(row[name] != value for name, value in columns.items()):
+            raise RuntimeError(f"CORRUPT_RECORD: {label} columns differ from the record")
+        origin = row["target_origin"]
+        if origin is not None and origin != evaluation_no:
+            source = db.execute("SELECT target_id, target_origin FROM evaluations WHERE depot_id = ? "
+                                "AND evaluation_no = ?", (depot_id, origin)).fetchone()
+            if source is None or source["target_id"] != row["target_id"] or source["target_origin"] != origin:
+                raise RuntimeError(f"CORRUPT_RECORD: {label} target origin {origin}")
+        return StoredEvaluation(row["depot_id"], row["evaluation_no"], row["kind"], row["status"], row["created_at"],
+                                row["record_sha256"], _readonly(record), row["target_origin"])
+
+    def evaluation(self, depot_id: str, evaluation_no: int) -> StoredEvaluation:
+        return self._load_evaluation(self._db, depot_id, evaluation_no)
+
+    def evaluations(self, depot_id: str, *, kind: str | None = None, after: int = 0) -> list[StoredEvaluation]:
+        query = "SELECT evaluation_no FROM evaluations WHERE depot_id = ? AND evaluation_no > ?"
+        args: tuple = (depot_id, after)
+        if kind is not None:
+            query, args = query + " AND kind = ?", args + (kind,)
+        numbers = [r[0] for r in self._db.execute(query + " ORDER BY evaluation_no", args)]
+        return [self._load_evaluation(self._db, depot_id, n) for n in numbers]
+
+    def _latest_where(self, depot_id, condition, args=(), *, valid_only=False) -> StoredEvaluation | None:
+        invalid = self.invalidations(depot_id) if valid_only else {}
+        for (number,) in self._db.execute(f"SELECT evaluation_no FROM evaluations WHERE depot_id = ? AND {condition} "
+                                          "ORDER BY evaluation_no DESC", (depot_id, *args)):
+            if number not in invalid:
+                return self._load_evaluation(self._db, depot_id, number)
+        return None
+
+    def latest_evaluation(self, depot_id: str) -> StoredEvaluation | None:
+        """The latest regular attempt (simulations excluded), successful, failed or invalidated."""
+        return self._latest_where(depot_id, "kind = 'proposal'")
+
+    def last_successful_evaluation(self, depot_id: str) -> StoredEvaluation | None:
+        """The latest regular evaluation with a rule-conforming result that is not invalidated (M-23, F7)."""
+        placeholders = ", ".join("?" for _ in SUCCESSFUL_STATUSES)
+        return self._latest_where(depot_id, f"kind = 'proposal' AND status IN ({placeholders})", SUCCESSFUL_STATUSES,
+                                  valid_only=True)
+
+    def frozen_target_source(self, depot_id: str, revision_no: int, assignment_no: int) -> StoredEvaluation | None:
+        """The latest successful regular record carrying a non-provisional target for this revision and assignment.
+
+        Simulations, failed runs (MR5-02) and invalidated targets (F1(g))
+        never provide a frozen target; whether it still applies (signal day,
+        ``v ≥ v0``) is decided by ``FrozenTarget.applies_to``.
+        """
+        placeholders = ", ".join("?" for _ in SUCCESSFUL_STATUSES)
+        return self._latest_where(depot_id, "kind = 'proposal' AND target_id IS NOT NULL AND target_provisional = 0 "
+                                            f"AND status IN ({placeholders}) AND revision_no = ? AND assignment_no = ?",
+                                  (*SUCCESSFUL_STATUSES, revision_no, assignment_no), valid_only=True)
+
+    # -- invalidation (F1(g)) -------------------------------------------
+    def invalidate_evaluation(self, depot_id: str, evaluation_no: int, reason: str) -> int:
+        """Declare one record invalid. If it froze its target, every record reusing that target is invalid too."""
+        reason = _reason(reason)
+        with self._write() as db:
+            if db.execute("SELECT 1 FROM evaluations WHERE depot_id = ? AND evaluation_no = ?",
+                          (depot_id, evaluation_no)).fetchone() is None:
+                raise NotFoundError(f"{depot_id}/evaluation {evaluation_no}")
+            return self._insert_invalidation(db, "depot_id = ? AND evaluation_no = ?", (depot_id, evaluation_no),
+                                             (depot_id, evaluation_no, None), reason)
+
+    def invalidate_code_version(self, code_sha256: str, reason: str) -> int:
+        """Declare every record of this code version (``code_version_id``) invalid, e.g. after a
+        calculation fix; targets frozen by those records are invalid wherever they were reused."""
+        reason = _reason(reason)
+        with self._write() as db:
+            if db.execute("SELECT 1 FROM evaluations WHERE code_sha256 = ? LIMIT 1", (code_sha256,)).fetchone() is None:
+                raise NotFoundError(f"code version {code_sha256}")
+            return self._insert_invalidation(db, "code_sha256 = ?", (code_sha256,), (None, None, code_sha256), reason)
+
+    def _insert_invalidation(self, db, condition, args, values, reason) -> int:
+        existing = db.execute(f"SELECT invalidation_no FROM invalidations WHERE {condition}", args).fetchone()
+        if existing is not None:
+            return existing[0]
+        number = (db.execute("SELECT MAX(invalidation_no) FROM invalidations").fetchone()[0] or 0) + 1
+        db.execute("INSERT INTO invalidations(invalidation_no, depot_id, evaluation_no, code_sha256, reason, "
+                   "created_at) VALUES (?, ?, ?, ?, ?, ?)", (number, *values, reason, self._clock()))
+        return number
+
+    def invalidations(self, depot_id: str) -> Mapping[int, Invalidation]:
+        """Invalid records of a depot with the declaration that hit them.
+
+        A record is invalid if it was declared so itself, if its code version
+        was, or if it reuses a target whose freezing record is invalid. The
+        invalidity spreads only forward from the freezing record (decision
+        24.12.2026): an invalid reusing record never invalidates the target.
+        """
+        hits = self._db.execute(
+            "SELECT e.evaluation_no AS hit, e.target_origin AS origin, i.* FROM evaluations e "
+            "JOIN invalidations i ON (i.depot_id = e.depot_id AND i.evaluation_no = e.evaluation_no) "
+            "OR i.code_sha256 = e.code_sha256 WHERE e.depot_id = ? ORDER BY i.invalidation_no, e.evaluation_no",
+            (depot_id,)).fetchall()
+        result, origins = {}, {}
+        for row in hits:
+            declaration = Invalidation(row["invalidation_no"], row["depot_id"], row["evaluation_no"],
+                                       row["code_sha256"], row["reason"], row["created_at"])
+            result.setdefault(row["hit"], declaration)
+            if row["origin"] == row["hit"]:
+                origins.setdefault(row["origin"], declaration)
+        for row in self._db.execute("SELECT evaluation_no, target_origin FROM evaluations WHERE depot_id = ? "
+                                    "AND target_origin IS NOT NULL ORDER BY evaluation_no", (depot_id,)):
+            if row["target_origin"] in origins:
+                result.setdefault(row["evaluation_no"], origins[row["target_origin"]])
+        return MappingProxyType(result)
+
+    def invalidation_of(self, depot_id: str, evaluation_no: int) -> Invalidation | None:
+        return self.invalidations(depot_id).get(evaluation_no)
+
+    def is_proposal(self, depot_id: str, evaluation_no: int) -> bool:
+        return self._db.execute("SELECT 1 FROM proposals WHERE depot_id = ? AND evaluation_no = ?",
+                                (depot_id, evaluation_no)).fetchone() is not None
+
+    def proposal_events(self, depot_id: str, evaluation_no: int) -> list[ProposalEvent]:
+        return [ProposalEvent(r["event_no"], r["status"], r["note"], r["created_at"]) for r in
+                self._db.execute("SELECT * FROM proposal_events WHERE depot_id = ? AND evaluation_no = ? "
+                                 "ORDER BY event_no", (depot_id, evaluation_no))]
+
+    def append_proposal_event(self, depot_id: str, evaluation_no: int, status: str, *,
+                              expected_event_no: int, note: str | None = None) -> int:
+        """Record the editing status of a proposal (M-12). Never touches the record or the holdings.
+
+        ``expected_event_no`` is the number of the latest known event (0 for
+        none); a different current state raises ``ConcurrentUpdateError``.
+        """
+        if status not in EDITING_STATUSES:
+            raise AssistantInputError("INVALID_EDITING_STATUS", "status", repr(status))
+        if note is not None:
+            if not isinstance(note, str) or len(note.strip()) > 500:
+                raise AssistantInputError("INVALID_NOTE", "note")
+            note = note.strip() or None
+        with self._write() as db:
+            if db.execute("SELECT 1 FROM proposals WHERE depot_id = ? AND evaluation_no = ?",
+                          (depot_id, evaluation_no)).fetchone() is None:
+                raise AssistantInputError("NOT_A_PROPOSAL", "evaluation_no", f"{depot_id}#{evaluation_no}")
+            latest = db.execute("SELECT MAX(event_no) FROM proposal_events WHERE depot_id = ? AND evaluation_no = ?",
+                                (depot_id, evaluation_no)).fetchone()[0] or 0
+            if latest != expected_event_no:
+                raise ConcurrentUpdateError(depot_id, expected_event_no, latest)
+            db.execute("INSERT INTO proposal_events(depot_id, evaluation_no, event_no, status, note, created_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?)", (depot_id, evaluation_no, latest + 1, status, note, self._clock()))
+            return latest + 1
 
 
 def _split_sql(script: str) -> list[str]:

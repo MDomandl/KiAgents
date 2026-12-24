@@ -46,7 +46,7 @@ def listed(*positions, cash=("1000", "USD"), as_of=DAY):
 def test_migration_from_empty_database_and_reopen_is_idempotent(tmp_path):
     path = tmp_path / "fresh.db"
     with Repository(path, allow_inside_repo=True) as repository:
-        assert repository.schema_version() == SCHEMA_VERSION == 1
+        assert repository.schema_version() == SCHEMA_VERSION == 2
     with Repository(path, allow_inside_repo=True) as repository:
         assert repository.schema_version() == SCHEMA_VERSION
     raw = sqlite3.connect(path)
