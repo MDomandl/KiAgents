@@ -349,6 +349,11 @@ class DisplayValuation:
     values: tuple[float | None, ...]
 
 
+def display_amount(value: float | None, rate: FxRate) -> float | None:
+    """A strategy-currency amount in ``rate.base`` for display only (None stays None)."""
+    return None if value is None else value / float(rate.rate)
+
+
 def display_view(valuation: DepotValuation, display_currency: str, rate: FxRate | None = None) -> DisplayValuation:
     """Convert strategy-currency values for display. Falls back to the strategy currency."""
     currency(display_currency, "display_currency")
@@ -372,8 +377,9 @@ def display_view(valuation: DepotValuation, display_currency: str, rate: FxRate 
     if problem:
         return DisplayValuation(strategy, None, f"Anzeige in {strategy}: {problem}", total=valuation.total,
                                 valued_total=valuation.valued_total, values=values, **common)
-    divisor = float(rate.rate)
-    convert = (lambda value: None if value is None else value / divisor)
+    def convert(value):
+        return display_amount(value, rate)
+
     note = f"Anzeige in {display_currency}, umgerechnet mit {fx_text(rate)}; nur Darstellung"
     return DisplayValuation(display_currency, rate, note, total=convert(valuation.total),
                             valued_total=convert(valuation.valued_total),

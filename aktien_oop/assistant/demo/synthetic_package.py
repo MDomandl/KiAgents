@@ -5,7 +5,8 @@ same arguments always produce byte-identical files and the same
 ``dataset_id``. Roles:
 
 - ``strategy_close``: adjusted closes of the universe (XNYS)
-- ``regime_close``: synthetic regime index under the ``^GSPC`` key (XNYS, provider close)
+- ``regime_close``: synthetic regime index under the ``^GSPC`` key (XNYS, provider close);
+  ``regime="falling"`` lets it fall steadily below its 200-session average (HOLD demo)
 - ``valuation_close``: unadjusted closes of the universe and one non-universe USD title (XNYS)
 - ``valuation_close_xetr``: unadjusted close of one EUR title (XETR)
 - ``fx_close``: ``EURUSD=X``, USD per EUR (XNYS)
@@ -44,6 +45,7 @@ UNIVERSE = (
 OTHER_USD = "ZZXU"
 OTHER_EUR = "ZZXE.DE"
 REGIME = "^GSPC"
+REGIME_CURVES = ("rising", "falling")
 FX = "EURUSD=X"
 SOURCE = "synthetic (aktien_oop.assistant.demo, keine Marktdaten)"
 
@@ -86,7 +88,7 @@ def _json(value) -> bytes:
 
 def build_synthetic_package(target: Path, *, end: date, sessions: int = 300,
                             splits: Mapping[str, tuple[date, int]] | None = None,
-                            events_end: date | None = None) -> SyntheticPackage:
+                            events_end: date | None = None, regime: str = "rising") -> SyntheticPackage:
     """Write the package into the new or empty directory ``target``.
 
     ``end`` must be an XNYS session. ``splits`` maps a valuation ticker to
@@ -94,7 +96,11 @@ def build_synthetic_package(target: Path, *, end: date, sessions: int = 300,
     ``ratio`` times higher, adjusted closes are unaffected. ``events_end``
     bounds the declared split coverage; by default it reaches the pinned
     observation date, so holdings entered on that day can still be valued.
+    ``regime`` selects the regime curve; the default ``"rising"`` keeps the
+    package byte-identical to earlier versions.
     """
+    if regime not in REGIME_CURVES:
+        raise ValueError(f"unknown regime curve {regime!r}")
     target = Path(target)
     if target.exists() and any(target.iterdir()):
         raise FileExistsError(target)
@@ -124,8 +130,9 @@ def build_synthetic_package(target: Path, *, end: date, sessions: int = 300,
     strategy = {ticker: series(i, us_days) for i, ticker in enumerate(tickers)}
     valuation = {ticker: series(i, us_days, ticker) for i, ticker in enumerate(valuation_tickers)}
     xetr = {OTHER_EUR: series(len(valuation_tickers), eu_days, OTHER_EUR)}
-    regime = {REGIME: [f"{4000 * math.exp(0.0003 * t + 0.03 * math.sin(2 * math.pi * t / 120)):.2f}"
-                       for t in range(len(us_days))]}
+    drift = 0.0003 if regime == "rising" else -0.001
+    regime_close = {REGIME: [f"{4000 * math.exp(drift * t + 0.03 * math.sin(2 * math.pi * t / 120)):.2f}"
+                             for t in range(len(us_days))]}
     fx = {FX: [f"{1.08 + 0.04 * math.sin(2 * math.pi * t / 90):.6f}" for t in range(len(us_days))]}
 
     files = {
@@ -134,7 +141,7 @@ def build_synthetic_package(target: Path, *, end: date, sessions: int = 300,
     }
     roles = {
         "strategy_close": ("adjusted_close", TRADING_VENUE, us_days, strategy),
-        "regime_close": ("provider_close", TRADING_VENUE, us_days, regime),
+        "regime_close": ("provider_close", TRADING_VENUE, us_days, regime_close),
         "valuation_close": ("provider_close", TRADING_VENUE, us_days, valuation),
         "valuation_close_xetr": ("provider_close", "XETR", eu_days, xetr),
         "fx_close": ("provider_close", TRADING_VENUE, us_days, fx),
