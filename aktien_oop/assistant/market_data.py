@@ -1,8 +1,9 @@
 """Market-data port for depot valuation, with a pinned local package adapter.
 
-The port answers one question: which unadjusted close, in which trading
+The port answers two questions: which unadjusted close, in which trading
 currency, is valid for an instrument at the valuation date ``v``, and which
-exchange rates are valid at ``v``. Anything that is not evidenced is returned
+exchange rates are valid at ``v`` (``snapshot``); and which universe, sectors,
+strategy and regime closes apply to a signal at ``s`` (``strategy_inputs``). Anything that is not evidenced is returned
 as ``Unavailable`` with a stable code; nothing is estimated or replaced by
 another price basis (no silent fallback to adjusted closes).
 
@@ -45,6 +46,9 @@ _HASH = re.compile(r"[a-f0-9]{64}")
 _DATASET_ID = re.compile(r"sha256:[a-f0-9]{64}")
 _ROLE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _TICKER = re.compile(r"[A-Z0-9^][A-Z0-9.^=_-]{0,31}")
+STRATEGY_ROLE = "strategy_close"
+REGIME_ROLE = "regime_close"
+REGIME_TICKER = "^GSPC"
 
 
 class InvalidValuationRequest(ValueError):
@@ -136,6 +140,27 @@ class MarketSnapshot:
         return self.valuation_date < self.last_complete_session
 
 
+@dataclass(frozen=True)
+class StrategyInputs:
+    """Signal inputs at ``s``: universe, sectors, strategy and regime closes (MR4).
+
+    ``prices`` holds adjusted strategy closes of the universe and ``regime``
+    the unadjusted ^GSPC close, both on XNYS sessions up to ``signal_day``.
+    ``sector_provenance`` says where the sector state comes from (F7.1); it
+    is never presented as historical sector information.
+    """
+
+    source: str
+    observed_at: datetime
+    signal_day: date
+    universe: tuple[str, ...]
+    sectors: Mapping[str, str]
+    universe_provenance: str
+    sector_provenance: str
+    prices: pd.DataFrame
+    regime: pd.DataFrame
+
+
 class MarketDataPort(Protocol):
     def snapshot(self, symbols: Sequence[str], *, target_currency: str,
                  extra_currencies: Sequence[str] = (), valuation_date: date | None = None) -> MarketSnapshot:
@@ -147,6 +172,14 @@ class MarketDataPort(Protocol):
         carry the snapshot's ``source``. Raises ``MarketDataUnavailable`` if
         the provider cannot deliver at all and ``InvalidValuationRequest`` for
         an invalid ``valuation_date``."""
+
+    def strategy_inputs(self, *, signal_day: date, period_days: int) -> StrategyInputs:
+        """Universe, sectors and closes for a signal at ``signal_day``.
+
+        The closes cover at most ``period_days`` calendar days up to and
+        including ``signal_day`` and must be available at the observation
+        time. Raises ``MarketDataUnavailable`` if they cannot be delivered
+        completely (F7: no partial universe)."""
 
 
 def last_session_on_or_before(calendar_name: str, day: date) -> date | None:
@@ -411,6 +444,39 @@ class PackageMarketData:
             return self._snapshot(symbols, target_currency, extra_currencies, valuation_date)
         except DataQualityError as error:  # e.g. an unresolvable calendar range
             raise MarketDataUnavailable(_first_code(error), str(error)) from error
+
+    def strategy_inputs(self, *, signal_day: date, period_days: int) -> StrategyInputs:
+        if type(signal_day) is not date or type(period_days) is not int or period_days < 1:
+            raise InvalidValuationRequest("INVALID_SIGNAL_REQUEST", f"{signal_day!r} {period_days!r}")
+        observed_at = self.clock()
+        # Read without ``history_starts``: a leading gap of any universe title is not evidenced
+        # as a short history here and blocks the whole signal (F7). Evidenced short histories
+        # follow with the live adapter (MR7, M330-403).
+        try:
+            package = load_price_package(self.package_dir, expected_dataset_id=self.dataset_id)
+            frames = {}
+            for role, basis, tickers in ((STRATEGY_ROLE, "adjusted_close", package.universe),
+                                         (REGIME_ROLE, VALUATION_PRICE_BASIS, (REGIME_TICKER,))):
+                coverage = package.series.get(role)
+                if coverage is None:
+                    raise MarketDataUnavailable("STRATEGY_ROLE_MISSING", role)
+                if coverage.calendar != TRADING_VENUE or coverage.end < signal_day:
+                    raise MarketDataUnavailable("STRATEGY_DATA_NOT_COVERED",
+                                                f"{role} endet {coverage.end.isoformat()}")
+                start = max(coverage.start, signal_day - timedelta(days=period_days))
+                frames[role] = package.read_prices(role=role, price_basis=basis, tickers=list(tickers),
+                                                   start=start, end=signal_day, observed_at=observed_at).prices
+        except DataQualityError as error:
+            raise MarketDataUnavailable(_first_code(error), str(error)) from error
+        prices = frames[STRATEGY_ROLE]
+        if not len(prices.index) or prices.index[-1].date() != signal_day:
+            raise MarketDataUnavailable("STRATEGY_DATA_NOT_COVERED", f"kein Kurs am {signal_day.isoformat()}")
+        provenance = f"Datenpaket, Stand {package.universe_as_of.isoformat()} ({package.universe_provenance})"
+        return StrategyInputs(self.source, observed_at, signal_day, tuple(package.universe),
+                              MappingProxyType(dict(package.sectors)), provenance,
+                              f"Sektorstand laut Datenpaket vom {package.universe_as_of.isoformat()}, "
+                              "nicht als historischer Sektorstand belegt",
+                              prices, frames[REGIME_ROLE])
 
     def _snapshot(self, symbols, target_currency, extra_currencies, valuation_date) -> MarketSnapshot:
         currency(target_currency, "target_currency")
